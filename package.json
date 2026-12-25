@@ -1,0 +1,23 @@
+{
+  "name": "claude-referral-bot",
+  "version": "1.0.0",
+  "description": "Telegram bot scraping X, Threads, and Reddit for fresh Claude referral links with auto-checking, 1-click copy, and Garis 3 menu.",
+  "type": "module",
+  "main": "js/main.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node js/main.js",
+    "diagnose": "node js/diagnose.js",
+    "test": "node --test js/tests/*.test.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "ws": "^8.18.0"
+  },
+  "optionalDependencies": {
+    "playwright-core": "^1.51.0"
+  }
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-referral-bot"
+version = "0.1.0"
+description = "Telegram bot that monitors X, Threads, and Reddit every 30s for public Claude referral links with one-click copy."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.15.0",
+    "httpx>=0.28.0",
+    "playwright>=1.49.0",
+    "python-dotenv>=1.0.1",
+]
+
+[project.scripts]
+claude-referral-bot = "claude_referral_bot.main:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
