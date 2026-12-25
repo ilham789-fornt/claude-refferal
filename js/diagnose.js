@@ -51,7 +51,9 @@ export async function runDiagnose() {
   console.log("Query aktif:", settings.searchQueries);
   console.log(`Batas umur post: ${settings.maxPostAgeMinutes} menit`);
   const [, aiDesc] = geminiAgent.extractorStatusSummary();
-  console.log(`Gemini AI Extractor: ${aiDesc}\n`);
+  const [, webAiDesc] = geminiAgent.discoveryStatusSummary();
+  console.log(`AI Extractor: ${aiDesc}`);
+  console.log(`AI Web Discovery: ${webAiDesc}\n`);
 
   for (const scraper of scrapers) {
     const [ready, mode] = scraper.statusSummary();

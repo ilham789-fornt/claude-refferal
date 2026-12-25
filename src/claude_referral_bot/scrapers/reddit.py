@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from ..config import Settings
+from ..extractor import parse_social_timestamp
 from ..models import Platform, SocialPost
 from .base import BaseScraper, resolve_post_short_urls
 from .web_fallback import _unwrap_bing_url
@@ -42,6 +44,9 @@ class RedditScraper(BaseScraper):
         self._browser = None
         self._context = None
         self._playwright_unavailable: bool = False
+        self._force_headed: bool = False
+        self._sub_cursor: int = 0
+        self._mirror_sub_cursor: int = 0
         self._last_fetch_mono: float = 0.0
         self._active_mode: str = (
             "Reddit OAuth API"
@@ -456,143 +461,251 @@ class RedditScraper(BaseScraper):
                     for p in q_rss:
                         collected[p.post_id] = p
 
-        # Fallback 2: Public Reddit search mirrors (Arctic Shift / PullPush) + Bing RSS
-        if not use_json and not rss_search_ok:
-            mirror_posts = await self._fetch_mirrors(queries)
-            for p in mirror_posts:
+        # Fallback 2: Reddit browser DOM (real Chrome passes JS challenge, free/no API key)
+        if not use_json and not collected:
+            pw_posts = await self._fetch_via_reddit_browser()
+            for p in pw_posts:
                 collected[p.post_id] = p
 
-            # Fallback 3: Playwright old.reddit.com (uses real Chrome/Chromium TLS when httpx gets 403/429)
-            if not collected and not self._playwright_unavailable:
-                pw_posts = await self._fetch_via_playwright_old_reddit(queries)
-                for p in pw_posts:
+            # Fallback 3: Public Reddit mirrors (PullPush) + Bing RSS
+            if not collected:
+                mirror_posts = await self._fetch_mirrors(queries)
+                for p in mirror_posts:
                     collected[p.post_id] = p
 
             if queries:
                 self._query_cursor = (self._query_cursor + 1) % len(queries)
+        elif not use_json and queries:
+            self._query_cursor = (self._query_cursor + 1) % len(queries)
 
         posts = list(collected.values())
         if self.settings.resolve_short_urls and posts:
             await resolve_post_short_urls(posts, self._get_client())
         return posts
 
-    async def _fetch_via_playwright_old_reddit(self, queries: list[str]) -> list[SocialPost]:
-        if not queries:
-            return []
-        try:
-            if self._context is None:
-                from playwright.async_api import async_playwright
+    DESKTOP_CHROME_UA = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+    )
 
-                self._pw = await async_playwright().start()
-                args = ["--disable-blink-features=AutomationControlled"]
-                if self.settings.playwright_headless:
-                    args.append("--headless=new")
-                for channel in ("chrome", "chromium", None):
-                    try:
-                        kw: dict[str, Any] = {
-                            "headless": self.settings.playwright_headless,
-                            "args": args,
-                        }
-                        if channel is not None:
-                            kw["channel"] = channel
-                        self._browser = await self._pw.chromium.launch(**kw)
-                        break
-                    except Exception:
-                        continue
-                if self._browser is None:
-                    self._browser = await self._pw.chromium.launch(
-                        headless=self.settings.playwright_headless
-                    )
-                self._context = await self._browser.new_context(
-                    viewport={"width": 1280, "height": 900}
-                )
-        except Exception as exc:
-            self._playwright_unavailable = True
-            logger.debug("Reddit Playwright unavailable: %s", exc)
-            return []
+    async def _reset_reddit_browser(self) -> None:
+        if self._context is not None:
+            try:
+                await self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
 
-        query = queries[self._query_cursor % len(queries)]
-        page = await self._context.new_page()
-        try:
-            search_url = f"https://old.reddit.com/search?q={quote_plus(query)}&sort=new&t=day"
-            await page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-            await page.wait_for_timeout(1500)
-            items = await page.eval_on_selector_all(
-                ".search-result-link",
-                """
-                (els) => els.slice(0, 20).map(el => {
-                    const titleEl = el.querySelector('a.search-title');
-                    const commentsEl = el.querySelector('a.search-comments');
-                    const authorEl = el.querySelector('a.author');
-                    const subEl = el.querySelector('a.search-subreddit-link');
-                    const timeEl = el.querySelector('time');
-                    const bodyEl = el.querySelector('.search-result-body');
-                    const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.href);
-                    return {
-                        title: titleEl ? titleEl.innerText : '',
-                        titleHref: titleEl ? titleEl.href : '',
-                        commentsHref: commentsEl ? commentsEl.href : '',
-                        author: authorEl ? authorEl.innerText : 'unknown',
-                        sub: subEl ? subEl.innerText : '',
-                        datetime: timeEl ? timeEl.getAttribute('datetime') : '',
-                        body: bodyEl ? bodyEl.innerText : '',
-                        links
-                    };
-                })
-                """,
+    async def _ensure_reddit_context(self) -> Any:
+        if self._context is not None:
+            return self._context
+        from playwright.async_api import async_playwright
+
+        self._pw = await async_playwright().start()
+        headless = False if self._force_headed else self.settings.playwright_headless
+        args = ["--disable-blink-features=AutomationControlled"]
+        if headless:
+            args.append("--headless=new")
+        for channel in ("chrome", "chromium", None):
+            try:
+                kwargs: dict[str, Any] = {"headless": headless, "args": args}
+                if channel is not None:
+                    kwargs["channel"] = channel
+                self._browser = await self._pw.chromium.launch(**kwargs)
+                break
+            except Exception:
+                continue
+        if self._browser is None:
+            self._browser = await self._pw.chromium.launch(
+                headless=headless, args=args
             )
-            posts: list[SocialPost] = []
-            for item in items:
-                post_url = str(item.get("commentsHref") or item.get("titleHref") or "").split("?")[0]
-                if "reddit.com" not in post_url:
-                    continue
-                post_id = post_url.rstrip("/").rsplit("/", 1)[-1]
-                if not post_id:
-                    continue
-                dt_raw = str(item.get("datetime", "")).strip()
-                created_at = None
-                if dt_raw:
+        self._context = await self._browser.new_context(
+            viewport={"width": 1280, "height": 900},
+            locale="en-US",
+            user_agent=self.DESKTOP_CHROME_UA,
+        )
+        return self._context
+
+    @staticmethod
+    def _is_reddit_host(href: str) -> bool:
+        try:
+            host = (urlparse(href).hostname or "").lower()
+        except Exception:
+            return True
+        return (
+            host == "reddit.com"
+            or host.endswith(".reddit.com")
+            or host.endswith(".redd.it")
+            or host.endswith(".redditstatic.com")
+            or host.endswith(".redditmedia.com")
+        )
+
+    async def _scrape_reddit_subreddits(
+        self, context: Any, subs: list[str]
+    ) -> list[SocialPost]:
+        page = await context.new_page()
+        collected: dict[str, SocialPost] = {}
+        try:
+            for sub in subs:
+                items: list[dict[str, Any]] = []
+                try:
+                    resp = await page.goto(
+                        f"https://www.reddit.com/r/{sub}/new/",
+                        wait_until="domcontentloaded",
+                        timeout=20000,
+                    )
+                    if resp is not None and resp.status in {403, 429}:
+                        continue
                     try:
-                        created_at = datetime.fromisoformat(dt_raw.replace("Z", "+00:00"))
-                    except ValueError:
-                        created_at = None
-                author = str(item.get("author", "unknown")).strip()
-                sub = str(item.get("sub", "")).strip()
-                text = f"{item.get('title', '')}\n{item.get('body', '')}".strip()
-                cand_urls = [str(u) for u in item.get("links", []) if "reddit.com" not in str(u)]
-                if item.get("titleHref") and "reddit.com" not in str(item["titleHref"]):
-                    cand_urls.append(str(item["titleHref"]))
-                posts.append(
-                    SocialPost(
+                        await page.wait_for_selector("shreddit-post", timeout=7000)
+                    except Exception:
+                        pass
+                    try:
+                        await page.wait_for_function(
+                            "() => document.querySelectorAll('shreddit-post').length >= 5",
+                            timeout=4000,
+                        )
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(500)
+                    items = await page.evaluate(
+                        """
+                        () => Array.from(document.querySelectorAll('shreddit-post'))
+                            .slice(0, 30)
+                            .map(el => ({
+                                postUrl: el.getAttribute('content-href') || el.getAttribute('permalink') || '',
+                                rawId: el.getAttribute('id') || '',
+                                author: el.getAttribute('author') || '',
+                                title: el.getAttribute('post-title') || '',
+                                sub: el.getAttribute('subreddit-prefixed-name') || el.getAttribute('subreddit-name') || '',
+                                created: el.getAttribute('created-timestamp') || '',
+                                text: el.innerText || '',
+                                links: Array.from(el.querySelectorAll('a[href]')).map(a => a.href),
+                            }))
+                        """
+                    )
+                except Exception:
+                    continue
+
+                for item in items or []:
+                    post_url = str(item.get("postUrl") or "").strip()
+                    if post_url.startswith("/"):
+                        post_url = f"https://www.reddit.com{post_url}"
+                    post_url = post_url.split("?")[0]
+                    if not re.match(r"^https?://", post_url, re.I) or "/comments/" not in post_url:
+                        continue
+                    raw_id = str(item.get("rawId") or "").removeprefix("t3_")
+                    post_id = raw_id or (
+                        post_url.rstrip("/").split("/comments/")[1].split("/")[0]
+                        if "/comments/" in post_url
+                        else post_url
+                    )
+                    if not post_id or post_id in collected:
+                        continue
+
+                    author_raw = str(item.get("author") or "unknown").strip()
+                    sub_val = str(item.get("sub") or "").strip() or (
+                        sub if sub.startswith("r/") else f"r/{sub}"
+                    )
+                    text_val = str(item.get("text") or item.get("title") or "").strip()
+                    candidate_urls: list[str] = []
+                    for raw_link in item.get("links") or []:
+                        link = str(raw_link)
+                        if (
+                            re.match(r"^https?://", link, re.I)
+                            and not self._is_reddit_host(link)
+                            and link not in candidate_urls
+                        ):
+                            candidate_urls.append(link)
+
+                    collected[post_id] = SocialPost(
                         platform=Platform.REDDIT,
                         post_id=post_id,
                         post_url=post_url,
-                        author=author if author.startswith("u/") else f"u/{author}",
-                        text=text,
-                        candidate_urls=cand_urls,
-                        source_context=sub if sub.startswith("r/") else (f"r/{sub}" if sub else ""),
-                        created_at=created_at,
+                        author=author_raw if author_raw.startswith("u/") else f"u/{author_raw}",
+                        text=text_val,
+                        candidate_urls=candidate_urls,
+                        source_context=sub_val,
+                        created_at=(
+                            parse_social_timestamp(str(item.get("created", "")))
+                            if item.get("created")
+                            else None
+                        ),
                     )
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
+        return list(collected.values())
+
+    async def _fetch_via_reddit_browser(self) -> list[SocialPost]:
+        subs = list(self.settings.reddit_subreddits or [])
+        if not subs or self._playwright_unavailable:
+            return []
+        chosen = [subs[0]]
+        if len(subs) > 1:
+            chosen.append(subs[1 + (self._sub_cursor % (len(subs) - 1))])
+            self._sub_cursor += 1
+
+        try:
+            posts = await self._scrape_reddit_subreddits(
+                await self._ensure_reddit_context(), chosen
+            )
+            has_display = bool(
+                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            )
+            if (
+                not posts
+                and not self._force_headed
+                and self.settings.playwright_headless
+                and has_display
+            ):
+                logger.warning(
+                    "Reddit headless tidak mendapat postingan (JS challenge); beralih otomatis ke Chromium desktop non-headless..."
+                )
+                self._force_headed = True
+                await self._reset_reddit_browser()
+                posts = await self._scrape_reddit_subreddits(
+                    await self._ensure_reddit_context(), chosen
                 )
             if posts:
-                self._active_mode = "Reddit Playwright (old.reddit.com)"
+                self._active_mode = "Reddit Playwright (Chrome)"
             return posts
         except Exception as exc:
-            logger.debug("Reddit Playwright error: %s", exc)
+            msg = str(exc)
+            if any(
+                marker in msg
+                for marker in (
+                    "Playwright",
+                    "Executable",
+                    "No module named",
+                    "missing dependencies",
+                )
+            ):
+                self._playwright_unavailable = True
+                logger.warning(
+                    "Reddit Playwright/Chrome tidak tersedia (%s); beralih ke mirror publik.",
+                    msg.splitlines()[0] if msg else type(exc).__name__,
+                )
+            else:
+                logger.warning("Reddit Playwright scrape gagal: %s", msg)
             return []
-        finally:
-            await page.close()
 
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        await self._reset_reddit_browser()

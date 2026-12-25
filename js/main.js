@@ -66,7 +66,7 @@ async function main() {
 
   const [aiReady, aiMode] = geminiAgent.extractorStatusSummary();
   console.info(
-    `🚀 Claude Referral Multi-Agent Bot (Node.js) aktif! Scan tiap ${settings.pollIntervalSeconds}s | Gemini AI Extractor: ${aiMode} (ready=${aiReady})`
+    `🚀 Claude Referral Multi-Agent Bot (Node.js) aktif! Scan tiap ${settings.pollIntervalSeconds}s | AI Extractor: ${aiMode} (ready=${aiReady})`
   );
 
   let shuttingDown = false;

@@ -179,7 +179,7 @@ class TelegramApp:
         if self.monitor and getattr(self.monitor, "gemini_agent", None) is not None:
             ai_ready, ai_desc = self.monitor.gemini_agent.extractor_status_summary()
             lines.append(
-                f"{'🤖' if ai_ready else '⚪'} <b>Gemini AI Extractor:</b> {html.escape(ai_desc)}"
+                f"{'🤖' if ai_ready else '⚪'} <b>AI Extractor:</b> {html.escape(ai_desc)}"
             )
         for scraper in self.scrapers:
             ready, info = scraper.status_summary()

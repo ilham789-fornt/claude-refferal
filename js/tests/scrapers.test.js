@@ -35,8 +35,7 @@ describe("scrapers parsers", () => {
       searchQueries: ["https://claude.ai/referral/", "claude.ai/referral"],
     });
     const fastQuery = scraper._buildFastQuery();
-    assert.match(fastQuery, /https:\/\/claude\.ai\/referral/);
-    assert.match(fastQuery, /claude\.ai\/referral/);
+    assert.equal(fastQuery, "claude.ai/referral");
 
     const payload = {
       data: {

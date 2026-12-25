@@ -120,7 +120,11 @@ export function findBrowserExecutable(settings) {
 export const DESKTOP_CHROME_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
-export async function launchPlaywrightBrowser(settings, headlessOverride = null) {
+export async function launchPlaywrightBrowser(
+  settings,
+  headlessOverride = null,
+  proxyConfig = null
+) {
   const { chromium } = await import("playwright-core");
   const headless =
     headlessOverride === null ? settings.playwrightHeadless : headlessOverride;
@@ -129,18 +133,20 @@ export async function launchPlaywrightBrowser(settings, headlessOverride = null)
     args.push("--headless=new");
   }
   const exePath = findBrowserExecutable(settings);
+  const proxyOpt = proxyConfig ? { proxy: proxyConfig } : {};
 
   if (exePath) {
     return chromium.launch({
       headless,
       executablePath: exePath,
       args,
+      ...proxyOpt,
     });
   }
 
   for (const channel of ["chrome", "chromium", undefined]) {
     try {
-      const opts = { headless, args };
+      const opts = { headless, args, ...proxyOpt };
       if (channel) opts.channel = channel;
       return await chromium.launch(opts);
     } catch {

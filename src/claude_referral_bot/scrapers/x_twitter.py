@@ -5,6 +5,7 @@ import logging
 import os
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,7 @@ from ..config import Settings
 from ..extractor import parse_social_timestamp
 from ..models import Platform, SocialPost
 from .base import BaseScraper, resolve_post_short_urls
+from .session_pool import SessionPool
 from .web_fallback import WebIndexFallback
 
 if TYPE_CHECKING:
@@ -29,9 +31,14 @@ class XTwitterScraper(BaseScraper):
         self.settings = settings
         self._client: httpx.AsyncClient | None = None
         self._pw = None
-        self._browser = None
-        self._context = None
-        self._live_page = None
+        self._slot_browsers: dict[int, Any] = {}
+        self._slot_contexts: dict[int, Any] = {}
+        self._live_pages: dict[int, Any] = {}
+        self._sessions = SessionPool(
+            self._build_session_entries(),
+            self.settings.x_proxies,
+            cooldown_seconds=self.settings.session_cooldown_seconds,
+        )
         self._live_graphql_posts: list[SocialPost] = []
         self._live_response_tasks: list[asyncio.Task[None]] = []
         self._live_statuses: list[int] = []
@@ -49,6 +56,8 @@ class XTwitterScraper(BaseScraper):
             return False, "Dinonaktifkan di .env"
         if self.settings.x_bearer_token:
             return True, "Aktif (X API v2)"
+        if self.settings.x_sessions and len(self._sessions) > 0:
+            return True, f"Aktif (Playwright pool: {len(self._sessions)} sesi)"
         if self.settings.x_storage_state_path.exists():
             return True, f"Aktif (Playwright session: {self.settings.x_storage_state_path})"
         if self.settings.x_auth_token:
@@ -173,71 +182,147 @@ class XTwitterScraper(BaseScraper):
         "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
     )
 
-    async def _launch_browser(self, pw: Any) -> Any:
+    def _build_session_entries(self) -> list[dict[str, Any]]:
+        configured = list(self.settings.x_sessions or [])
+        legacy = not configured
+        raw_list = configured if configured else [{}]
+        entries: list[dict[str, Any]] = []
+        for idx, raw in enumerate(raw_list):
+            if not isinstance(raw, dict):
+                continue
+            if legacy:
+                auth_token = self.settings.x_auth_token
+                ct0 = self.settings.x_ct0
+                username = self.settings.x_username
+                password = self.settings.x_password
+                email = self.settings.x_email
+                storage_path = self.settings.x_storage_state_path
+            else:
+                auth_token = raw.get("auth_token") or raw.get("x_auth_token")
+                ct0 = raw.get("ct0") or raw.get("x_ct0")
+                username = raw.get("username") or raw.get("x_username")
+                password = raw.get("password") or raw.get("x_password")
+                email = raw.get("email") or raw.get("x_email")
+                path_raw = raw.get("storage_state_path") or raw.get("path")
+                storage_path = (
+                    Path(str(path_raw))
+                    if path_raw
+                    else Path(f"auth_states/x_session_{idx + 1}.json")
+                )
+            entries.append(
+                {
+                    "label": str(raw.get("label") or f"x-{idx + 1}"),
+                    "auth_token": str(auth_token or "").strip() or None,
+                    "ct0": str(ct0 or "").strip() or None,
+                    "username": str(username or "").strip() or None,
+                    "password": str(password or "").strip() or None,
+                    "email": str(email or "").strip() or None,
+                    "storage_state_path": Path(storage_path),
+                }
+            )
+        return entries
+
+    def _pool_ready(self) -> bool:
+        if not self.settings.x_sessions:
+            return bool(
+                self.settings.x_storage_state_path.exists()
+                or self.settings.x_auth_token
+                or (self.settings.x_username and self.settings.x_password)
+            )
+        return any(
+            slot.data.get("auth_token")
+            or (slot.data.get("username") and slot.data.get("password"))
+            or Path(slot.data.get("storage_state_path")).exists()
+            for slot in self._sessions.slots
+        )
+
+    async def _launch_browser(self, pw: Any, slot: Any) -> Any:
         headless = False if self._force_headed else self.settings.playwright_headless
         args = ["--disable-blink-features=AutomationControlled"]
         if headless:
             args.append("--headless=new")
+        proxy_opt: dict[str, Any] = {}
+        if slot is not None and slot.proxy_config:
+            proxy_opt["proxy"] = slot.proxy_config
         for channel in ("chrome", "chromium", None):
             try:
                 kwargs: dict[str, Any] = {
                     "headless": headless,
                     "args": args,
+                    **proxy_opt,
                 }
                 if channel is not None:
                     kwargs["channel"] = channel
                 return await pw.chromium.launch(**kwargs)
             except Exception:
                 continue
-        return await pw.chromium.launch(headless=headless, args=args)
+        return await pw.chromium.launch(headless=headless, args=args, **proxy_opt)
 
-    async def _reset_playwright_browser(self) -> None:
-        for obj_name in ("_live_page", "_context", "_browser"):
-            obj = getattr(self, obj_name, None)
-            if obj is not None:
+    async def _reset_playwright_browser(self, slot: Any = None) -> None:
+        slots = [slot] if slot is not None else list(self._sessions.slots)
+        for item in slots:
+            idx = item.index
+            page = self._live_pages.pop(idx, None)
+            if page is not None:
                 try:
-                    await obj.close()
+                    await page.close()
                 except Exception:
                     pass
-                setattr(self, obj_name, None)
-        if self._pw is not None:
+            ctx = self._slot_contexts.pop(idx, None)
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            browser = self._slot_browsers.pop(idx, None)
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+        if slot is None and self._pw is not None:
             try:
                 await self._pw.stop()
             except Exception:
                 pass
             self._pw = None
 
-    async def _ensure_playwright_context(self) -> Any:
-        if self._context is not None:
-            return self._context
-        from playwright.async_api import async_playwright
+    async def _ensure_playwright_context(self, slot: Any) -> Any:
+        idx = slot.index
+        if self._slot_contexts.get(idx) is not None:
+            return self._slot_contexts[idx]
+        if self._pw is None:
+            from playwright.async_api import async_playwright
 
-        self._pw = await async_playwright().start()
-        self._browser = await self._launch_browser(self._pw)
-
-        if self.settings.x_storage_state_path.exists():
-            self._context = await self._browser.new_context(
-                storage_state=str(self.settings.x_storage_state_path),
+            self._pw = await async_playwright().start()
+        browser = await self._launch_browser(self._pw, slot)
+        storage_path = Path(slot.data.get("storage_state_path"))
+        has_state = storage_path.exists()
+        if has_state:
+            context = await browser.new_context(
+                storage_state=str(storage_path),
                 viewport={"width": 1280, "height": 900},
                 locale="en-US",
                 user_agent=self.DESKTOP_CHROME_UA,
             )
         else:
-            self._context = await self._browser.new_context(
+            context = await browser.new_context(
                 viewport={"width": 1280, "height": 900},
                 locale="en-US",
                 user_agent=self.DESKTOP_CHROME_UA,
             )
-            await self._context.add_init_script(
+            await context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
-            if self.settings.x_auth_token:
+            auth_token = slot.data.get("auth_token")
+            ct0 = slot.data.get("ct0")
+            if auth_token:
                 cookies: list[dict[str, Any]] = []
                 for domain in (".x.com", ".twitter.com"):
                     cookies.append(
                         {
                             "name": "auth_token",
-                            "value": self.settings.x_auth_token,
+                            "value": auth_token,
                             "domain": domain,
                             "path": "/",
                             "httpOnly": True,
@@ -245,21 +330,20 @@ class XTwitterScraper(BaseScraper):
                             "sameSite": "None",
                         }
                     )
-                    if self.settings.x_ct0:
+                    if ct0:
                         cookies.append(
                             {
                                 "name": "ct0",
-                                "value": self.settings.x_ct0,
+                                "value": ct0,
                                 "domain": domain,
                                 "path": "/",
                                 "secure": True,
                                 "sameSite": "Lax",
                             }
                         )
-                await self._context.add_cookies(cookies)
-                # If ct0 wasn't supplied, warm up /home once so X initializes ct0 CSRF cookie
-                if not self.settings.x_ct0:
-                    warmup_page = await self._context.new_page()
+                await context.add_cookies(cookies)
+                if not ct0:
+                    warmup_page = await context.new_page()
                     try:
                         await warmup_page.goto(
                             "https://x.com/home",
@@ -271,12 +355,21 @@ class XTwitterScraper(BaseScraper):
                         pass
                     finally:
                         await warmup_page.close()
-            elif self.settings.x_username and self.settings.x_password:
-                await self._login_with_credentials(self._context)
-        return self._context
+            elif slot.data.get("username") and slot.data.get("password"):
+                await self._login_with_credentials(context, slot)
+        self._slot_browsers[idx] = browser
+        self._slot_contexts[idx] = context
+        return context
 
-    async def _login_with_credentials(self, context: Any) -> None:
-        """Attempt standard X form login using .env credentials; stop if CAPTCHA/2FA appears."""
+    async def _login_with_credentials(self, context: Any, slot: Any = None) -> None:
+        """Attempt standard X form login using credentials; stop if CAPTCHA/2FA appears."""
+        data = slot.data if slot is not None else {}
+        username = data.get("username") or self.settings.x_username or ""
+        password = data.get("password") or self.settings.x_password or ""
+        email = data.get("email") or self.settings.x_email or username
+        storage_path = Path(
+            data.get("storage_state_path") or self.settings.x_storage_state_path
+        )
         page = await context.new_page()
         try:
             await page.goto(
@@ -286,11 +379,10 @@ class XTwitterScraper(BaseScraper):
             )
             user_input = page.locator('input[autocomplete="username"]')
             await user_input.wait_for(timeout=15000)
-            await user_input.fill(self.settings.x_username or "")
+            await user_input.fill(username)
             await user_input.press("Enter")
             await page.wait_for_timeout(2000)
 
-            # Check for anti-bot / CAPTCHA before continuing
             body_l = (await page.inner_text("body")).lower()
             if "captcha" in body_l or await page.locator('iframe[src*="arkose"]').count() > 0:
                 raise RuntimeError(
@@ -298,16 +390,15 @@ class XTwitterScraper(BaseScraper):
                     "Silakan isi cookie X_AUTH_TOKEN & X_CT0 di .env."
                 )
 
-            # Optional secondary prompt (X sometimes asks for email/username confirmation)
             alt_input = page.locator('input[data-testid="ocfEnterTextTextInput"]')
             if await alt_input.count() > 0:
-                await alt_input.fill(self.settings.x_email or self.settings.x_username or "")
+                await alt_input.fill(email or username)
                 await alt_input.press("Enter")
                 await page.wait_for_timeout(2000)
 
             pwd_input = page.locator('input[name="password"]')
             await pwd_input.wait_for(timeout=12000)
-            await pwd_input.fill(self.settings.x_password or "")
+            await pwd_input.fill(password)
             await pwd_input.press("Enter")
             await page.wait_for_timeout(4000)
 
@@ -326,9 +417,9 @@ class XTwitterScraper(BaseScraper):
                     "Login X gagal (masih di halaman login). Periksa X_USERNAME/X_PASSWORD atau gunakan cookie X_AUTH_TOKEN & X_CT0."
                 )
 
-            self.settings.x_storage_state_path.parent.mkdir(parents=True, exist_ok=True)
-            await context.storage_state(path=str(self.settings.x_storage_state_path))
-            logger.info("Login X berhasil dan session disimpan ke %s", self.settings.x_storage_state_path)
+            storage_path.parent.mkdir(parents=True, exist_ok=True)
+            await context.storage_state(path=str(storage_path))
+            logger.info("Login X berhasil dan session disimpan ke %s", storage_path)
         finally:
             await page.close()
 
@@ -379,7 +470,7 @@ class XTwitterScraper(BaseScraper):
 
             try:
                 await page.wait_for_selector(
-                    'article[data-testid="tweet"], [data-testid="emptyState"], input[name="text"]',
+                    'article, [data-testid="emptyState"], input[name="text"]',
                     timeout=12000,
                 )
             except Exception:
@@ -407,7 +498,7 @@ class XTwitterScraper(BaseScraper):
                 return list(deduped.values())
 
             articles = await page.eval_on_selector_all(
-                'article[data-testid="tweet"]',
+                'article',
                 """
                 (els) => els.slice(0, 25).map(el => {
                     const textEl = el.querySelector('[data-testid="tweetText"]');
@@ -480,7 +571,7 @@ class XTwitterScraper(BaseScraper):
         """Build a clean X Search query matching referral URLs directly."""
         queries = self.settings.search_queries
         if not queries:
-            return "https://claude.ai/referral"
+            return "claude.ai/referral"
 
         terms: list[str] = []
         seen: set[str] = set()
@@ -489,22 +580,21 @@ class XTwitterScraper(BaseScraper):
             if not stripped:
                 continue
             if stripped.startswith(("http://", "https://")) or ("/" in stripped and "." in stripped):
-                no_trailing = stripped.rstrip("/")
                 host_path = (
-                    no_trailing.removeprefix("https://")
+                    stripped.rstrip("/")
+                    .removeprefix("https://")
                     .removeprefix("http://")
                     .removeprefix("www.")
                 )
-                for candidate in (f"https://{host_path}", host_path):
-                    if candidate not in seen:
-                        seen.add(candidate)
-                        terms.append(candidate)
+                if host_path and host_path not in seen:
+                    seen.add(host_path)
+                    terms.append(host_path)
             elif stripped not in seen:
                 seen.add(stripped)
                 terms.append(stripped)
 
         if not terms:
-            return "https://claude.ai/referral"
+            return "claude.ai/referral"
         if len(terms) == 1:
             return terms[0]
         return " OR ".join(terms[:4])
@@ -558,12 +648,15 @@ class XTwitterScraper(BaseScraper):
         return False
 
     async def _scrape_x_live_tab(
-        self, context: Any, target_url: str, label: str, raw_query: str
+        self, context: Any, target_url: str, label: str, raw_query: str, slot: Any
     ) -> list[SocialPost]:
-        """Keep one X Search tab open and refresh cleanly for sub-10s capture."""
-        is_first_load = self._live_page is None or self._live_page.is_closed()
+        """Keep one X Search tab open per session and refresh cleanly for sub-10s capture."""
+        slot_key = slot.index
+        existing_page = self._live_pages.get(slot_key)
+        is_first_load = existing_page is None or existing_page.is_closed()
         if is_first_load:
-            self._live_page = await context.new_page()
+            existing_page = await context.new_page()
+            self._live_pages[slot_key] = existing_page
 
             async def _capture_json(response: Any) -> None:
                 try:
@@ -585,9 +678,9 @@ class XTwitterScraper(BaseScraper):
                             asyncio.create_task(_capture_json(response))
                         )
 
-            self._live_page.on("response", handle_response)
+            existing_page.on("response", handle_response)
 
-        page = self._live_page
+        page = existing_page
         self._live_graphql_posts.clear()
         self._live_response_tasks.clear()
         self._live_statuses.clear()
@@ -629,7 +722,7 @@ class XTwitterScraper(BaseScraper):
 
             try:
                 await page.wait_for_selector(
-                    'article[data-testid="tweet"], [data-testid="emptyState"], input[name="text"]',
+                    'article, [data-testid="emptyState"], input[name="text"]',
                     timeout=wait_sel_ms,
                 )
             except Exception:
@@ -667,17 +760,24 @@ class XTwitterScraper(BaseScraper):
 
             # Extract DOM cards too so card.wrapper t.co links are always captured even if GraphQL omitted them
             articles = await page.eval_on_selector_all(
-                'article[data-testid="tweet"]',
-                """
+                'article',
+                r"""
                 (els) => els.slice(0, 20).map(el => {
                     const textEl = el.querySelector('[data-testid="tweetText"]');
                     const timeEl = el.querySelector('time');
-                    const timeLink = el.querySelector('a[href*="/status/"]');
+                    const anchors = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+                    const timeLink = anchors.find(a => /\/status\/\d+/.test(a.href)) || anchors[0];
                     const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.href);
+                    let text = textEl ? textEl.innerText : '';
+                    if (!text) {
+                        const lines = String(el.innerText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                        text = lines.slice(3).join('\n') || lines.join('\n');
+                    }
                     return {
-                        text: textEl ? textEl.innerText : el.innerText,
+                        text,
                         href: timeLink ? timeLink.href : '',
                         datetime: timeEl ? timeEl.getAttribute('datetime') : '',
+                        timeText: timeLink ? (timeLink.innerText || '').trim() : '',
                         links
                     };
                 })
@@ -693,17 +793,24 @@ class XTwitterScraper(BaseScraper):
                         if self._live_response_tasks:
                             await asyncio.gather(*self._live_response_tasks, return_exceptions=True)
                         articles = await page.eval_on_selector_all(
-                            'article[data-testid="tweet"]',
-                            """
+                            'article',
+                            r"""
                             (els) => els.slice(0, 20).map(el => {
                                 const textEl = el.querySelector('[data-testid="tweetText"]');
                                 const timeEl = el.querySelector('time');
-                                const timeLink = el.querySelector('a[href*="/status/"]');
+                                const anchors = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+                                const timeLink = anchors.find(a => /\/status\/\d+/.test(a.href)) || anchors[0];
                                 const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.href);
+                                let text = textEl ? textEl.innerText : '';
+                                if (!text) {
+                                    const lines = String(el.innerText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                                    text = lines.slice(3).join('\n') || lines.join('\n');
+                                }
                                 return {
-                                    text: textEl ? textEl.innerText : el.innerText,
+                                    text,
                                     href: timeLink ? timeLink.href : '',
                                     datetime: timeEl ? timeEl.getAttribute('datetime') : '',
+                                    timeText: timeLink ? (timeLink.innerText || '').trim() : '',
                                     links
                                 };
                             })
@@ -739,7 +846,7 @@ class XTwitterScraper(BaseScraper):
                 parts = href.split("/status/")
                 post_id = parts[-1].split("/")[0]
                 author = "@" + parts[0].rstrip("/").rsplit("/", 1)[-1]
-                dt_raw = str(item.get("datetime", "")).strip()
+                dt_raw = str(item.get("datetime", "") or item.get("timeText", "")).strip()
                 text_val = str(item.get("text", ""))
                 created_at = parse_social_timestamp(
                     dt_raw,
@@ -775,11 +882,11 @@ class XTwitterScraper(BaseScraper):
         except Exception:
             # Reset persistent tab if crashed/closed so next tick creates a fresh one
             try:
-                if self._live_page is not None and not self._live_page.is_closed():
-                    await self._live_page.close()
+                current_page = self._live_pages.pop(slot_key, None)
+                if current_page is not None and not current_page.is_closed():
+                    await current_page.close()
             except Exception:
                 pass
-            self._live_page = None
             raise
 
     async def _fetch_via_playwright(self) -> list[SocialPost]:
@@ -787,81 +894,151 @@ class XTwitterScraper(BaseScraper):
         if now < self._rate_limit_until:
             return []
 
-        context = await self._ensure_playwright_context()
         collected: dict[str, SocialPost] = {}
+        active_slot = None
+        active_context = None
+        last_err: Exception | None = None
+        attempted_any = False
 
-        if self.settings.fast_mode:
-            fast_query = self._build_fast_query()
-            search_url = (
-                f"https://x.com/search?q={quote_plus(fast_query)}&src=typed_query&f=live"
-            )
+        for _ in range(max(1, len(self._sessions))):
+            slot = self._sessions.acquire()
+            if slot is None:
+                break
+            attempted_any = True
             try:
-                for p in await self._scrape_x_live_tab(
-                    context, search_url, f"fast:{fast_query}", raw_query=fast_query
-                ):
-                    collected[p.post_id] = p
+                context = await self._ensure_playwright_context(slot)
             except Exception as exc:
-                if "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(exc):
-                    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-                    if not self._force_headed and self.settings.playwright_headless and has_display:
-                        logger.warning(
-                            "X menolak mode headless (403); beralih otomatis ke Chromium desktop non-headless..."
-                        )
-                        self._force_headed = True
-                        self._rate_limit_until = 0.0
-                        await self._reset_playwright_browser()
-                        context = await self._ensure_playwright_context()
-                        try:
-                            for p in await self._scrape_x_live_tab(
-                                context, search_url, f"fast:{fast_query}", raw_query=fast_query
-                            ):
-                                collected[p.post_id] = p
-                            return list(collected.values())
-                        except Exception as headed_exc:
-                            exc = headed_exc
-                    if self.settings.web_search_fallback:
-                        logger.warning("X Playwright sedang cooldown (%s); beralih sementara ke Web Fallback.", exc)
-                        for p in await self._fallback.fetch(
-                            self._get_client(), self.settings.search_queries
-                        ):
-                            collected[p.post_id] = p
-                    else:
-                        raise
-                else:
-                    raise
-        elif self.settings.search_queries:
-            queries = self.settings.search_queries
-            query = queries[self._query_cursor % len(queries)]
-            self._query_cursor = (self._query_cursor + 1) % len(queries)
-            search_url = f"https://x.com/search?q={quote_plus(query)}&src=typed_query&f=live"
-            for p in await self._scrape_x_url(context, search_url, f"search:{query}"):
-                collected[p.post_id] = p
+                self._sessions.mark_failure(slot, f"browser launch: {exc}")
+                last_err = exc
+                continue
 
-        run_secondary = (
-            time.monotonic() >= self._rate_limit_until
-            and (
-                (not self.settings.fast_mode)
-                or (
-                    (now - self._last_secondary_mono)
-                    >= self.settings.secondary_scan_interval_seconds
+            slot_posts: dict[str, SocialPost] = {}
+            slot_err: Exception | None = None
+            if self.settings.fast_mode:
+                fast_query = self._build_fast_query()
+                search_url = (
+                    f"https://x.com/search?q={quote_plus(fast_query)}&src=typed_query&f=live"
+                )
+                try:
+                    for p in await self._scrape_x_live_tab(
+                        context, search_url, f"fast:{fast_query}", fast_query, slot
+                    ):
+                        slot_posts[p.post_id] = p
+                except Exception as exc:
+                    slot_err = exc
+
+                has_display = bool(
+                    os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+                )
+                if (
+                    not slot_posts
+                    and not self._force_headed
+                    and self.settings.playwright_headless
+                    and has_display
+                ):
+                    logger.warning(
+                        "X headless mengembalikan 0 tweet / ditolak; beralih otomatis ke Chromium desktop non-headless..."
+                    )
+                    self._force_headed = True
+                    self._rate_limit_until = 0.0
+                    await self._reset_playwright_browser(slot)
+                    try:
+                        context = await self._ensure_playwright_context(slot)
+                        for p in await self._scrape_x_live_tab(
+                            context, search_url, f"fast:{fast_query}", fast_query, slot
+                        ):
+                            slot_posts[p.post_id] = p
+                        slot_err = None
+                    except Exception as headed_exc:
+                        slot_err = headed_exc
+            elif self.settings.search_queries:
+                queries = self.settings.search_queries
+                query = queries[self._query_cursor % len(queries)]
+                self._query_cursor = (self._query_cursor + 1) % len(queries)
+                search_url = (
+                    f"https://x.com/search?q={quote_plus(query)}&src=typed_query&f=live"
+                )
+                try:
+                    for p in await self._scrape_x_url(context, search_url, f"search:{query}"):
+                        slot_posts[p.post_id] = p
+                except Exception as exc:
+                    slot_err = exc
+
+            if slot_posts:
+                collected.update(slot_posts)
+                self._sessions.mark_success(slot)
+                active_slot = slot
+                active_context = context
+                break
+
+            if slot_err is not None:
+                reason = str(slot_err)
+                lower = reason.lower()
+                cooldown = (
+                    600
+                    if any(
+                        kw in lower
+                        for kw in ("429", "rate limit", "rate-limit", "login", "captcha", "blocked")
+                    )
+                    else None
+                )
+                self._sessions.mark_failure(slot, reason, cooldown)
+                last_err = slot_err
+            else:
+                self._sessions.record_empty(slot, "0 tweet", threshold=2)
+                logger.warning("X sesi %s mengembalikan 0 tweet.", slot.label)
+
+        if active_context is not None:
+            run_secondary = (
+                time.monotonic() >= self._rate_limit_until
+                and (
+                    (not self.settings.fast_mode)
+                    or (
+                        (now - self._last_secondary_mono)
+                        >= self.settings.secondary_scan_interval_seconds
+                    )
                 )
             )
-        )
-        if run_secondary:
-            self._last_secondary_mono = now
-            if self.settings.x_scan_home:
-                try:
-                    for p in await self._scrape_x_url(context, "https://x.com/home", "home"):
-                        collected[p.post_id] = p
-                except Exception as exc:
-                    logger.warning("X Home scan skipped: %s", exc)
+            if run_secondary:
+                self._last_secondary_mono = now
+                if self.settings.x_scan_home:
+                    try:
+                        for p in await self._scrape_x_url(
+                            active_context, "https://x.com/home", "home"
+                        ):
+                            collected[p.post_id] = p
+                    except Exception as exc:
+                        logger.warning("X Home scan skipped: %s", exc)
 
-            for handle in self.settings.x_watch_profiles[:3]:
-                try:
-                    for p in await self._scrape_x_url(context, f"https://x.com/{handle}", f"@{handle}"):
-                        collected[p.post_id] = p
-                except Exception as exc:
-                    logger.warning("X profile @%s scan skipped: %s", handle, exc)
+                for handle in self.settings.x_watch_profiles[:3]:
+                    try:
+                        for p in await self._scrape_x_url(
+                            active_context, f"https://x.com/{handle}", f"@{handle}"
+                        ):
+                            collected[p.post_id] = p
+                    except Exception as exc:
+                        logger.warning("X profile @%s scan skipped: %s", handle, exc)
+        elif not collected:
+            if not attempted_any:
+                if self._sessions.all_cooling():
+                    logger.info(
+                        "X: semua sesi sedang cooldown (%s); scan dilewati.",
+                        self._sessions.status_summary(),
+                    )
+                return []
+            if self.settings.web_search_fallback:
+                err_text = str(last_err) if last_err is not None else "0 tweet"
+                logger.warning(
+                    "X Playwright gagal (%s); beralih ke Web Index Fallback.", err_text
+                )
+                for p in await self._fallback.fetch(
+                    self._get_client(), self.settings.search_queries
+                ):
+                    collected[p.post_id] = p
+            elif last_err is not None:
+                raise last_err
+            elif self.settings.fast_mode:
+                raise RuntimeError("X Playwright mengembalikan 0 tweet tanpa fallback")
 
         return list(collected.values())
 
@@ -971,11 +1148,7 @@ class XTwitterScraper(BaseScraper):
 
         if self.settings.x_bearer_token:
             posts = await self._fetch_via_api_v2()
-        elif (
-            self.settings.x_storage_state_path.exists()
-            or self.settings.x_auth_token
-            or (self.settings.x_username and self.settings.x_password)
-        ) and not self._playwright_unavailable:
+        elif self._pool_ready() and not self._playwright_unavailable:
             try:
                 posts = await self._fetch_via_playwright()
             except Exception as exc:
@@ -1010,21 +1183,7 @@ class XTwitterScraper(BaseScraper):
         return posts
 
     async def close(self) -> None:
-        if self._live_page is not None:
-            try:
-                await self._live_page.close()
-            except Exception:
-                pass
-            self._live_page = None
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        await self._reset_playwright_browser()

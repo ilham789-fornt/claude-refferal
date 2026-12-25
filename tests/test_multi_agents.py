@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import json as json_lib
 import sys
 import tempfile
 import unittest
@@ -169,6 +170,77 @@ class MultiAgentsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(gh_posts), 1)
         self.assertEqual(gh_posts[0].platform, Platform.GITHUB)
+
+    async def test_bozrouter_ai_extractor_uses_openai_compatible_gateway(self) -> None:
+        class _FakeBozResponse:
+            def __init__(self, status_code: int, payload: dict):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _FakeBozClient:
+            def __init__(self):
+                self.calls: list[tuple[str, dict, dict]] = []
+
+            async def post(self, url: str, *, headers: dict, json: dict):
+                self.calls.append((url, headers, json))
+                return _FakeBozResponse(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json_lib.dumps(
+                                        {
+                                            "referral_urls": [
+                                                "https://claude.ai/referral/BozPy77"
+                                            ]
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+
+        settings = Settings(
+            telegram_bot_token="tok",
+            bozrouter_api_key="sk-boz-test",
+            bozrouter_base_url="https://api.bozrouter.com/v1",
+            bozrouter_model="deepseek-v4.1-flash-1214",
+            gemini_ai_extractor=True,
+            gemini_max_daily_calls=5,
+            referral_strict_url_only=True,
+        )
+        fake_client = _FakeBozClient()
+        agent = GeminiAgent(settings, client=fake_client)  # type: ignore[arg-type]
+
+        ready, desc = agent.extractor_status_summary()
+        self.assertTrue(ready)
+        self.assertIn("BozRouter/deepseek-v4.1-flash-1214", desc)
+        # Discovery stays disabled unless explicitly enabled or Gemini is configured.
+        discover_ready, _ = agent.discovery_status_summary()
+        self.assertFalse(discover_ready)
+
+        post = SocialPost(
+            platform=Platform.X,
+            post_id="boz-1",
+            post_url="https://x.com/a/status/boz-1",
+            author="@a",
+            text="Claude referral pass gratis claude[.]ai/referral/BozPy77",
+            created_at=datetime.now(timezone.utc),
+        )
+        matches = await agent.extract_matches_from_post(post, strict_url_only=True)
+        self.assertEqual(len(fake_client.calls), 1)
+        url, headers, payload = fake_client.calls[0]
+        self.assertEqual(url, "https://api.bozrouter.com/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer sk-boz-test")
+        self.assertEqual(payload["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].referral_url, "https://claude.ai/referral/BozPy77")
 
     async def test_gemini_ai_extractor_and_discovery_respect_quotas_and_monitor(self) -> None:
         settings = Settings(

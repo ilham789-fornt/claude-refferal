@@ -9,14 +9,20 @@ import {
   resolvePostShortUrls,
 } from "./base.js";
 import { WebIndexFallback } from "./web_fallback.js";
+import { SessionPool } from "./session_pool.js";
 
 export class XTwitterScraper {
   constructor(settings) {
     this.settings = settings;
     this.platform = Platform.X;
-    this._browser = null;
-    this._context = null;
-    this._livePage = null;
+    this._slotBrowsers = new Map();
+    this._slotContexts = new Map();
+    this._livePages = new Map();
+    this._sessions = new SessionPool(
+      this._buildSessionEntries(),
+      this.settings.xProxies || [],
+      this.settings.sessionCooldownSeconds || 300
+    );
     this._liveGraphqlPosts = [];
     this._liveResponseTasks = [];
     this._liveStatuses = [];
@@ -33,6 +39,12 @@ export class XTwitterScraper {
   statusSummary() {
     if (!this.settings.xEnabled) return [false, "Dinonaktifkan di .env"];
     if (this.settings.xBearerToken) return [true, "Aktif (X API v2)"];
+    if (this.settings.xSessions?.length && this._sessions.length > 0) {
+      return [
+        true,
+        `Aktif (Playwright pool: ${this._sessions.length} sesi; ${this._sessions.statusSummary()})`,
+      ];
+    }
     if (fs.existsSync(this.settings.xStorageStatePath)) {
       return [true, `Aktif (Playwright session: ${this.settings.xStorageStatePath})`];
     }
@@ -56,7 +68,7 @@ export class XTwitterScraper {
 
   _buildFastQuery() {
     const queries = this.settings.searchQueries || [];
-    if (queries.length === 0) return "https://claude.ai/referral";
+    if (queries.length === 0) return "claude.ai/referral";
     const terms = [];
     const seen = new Set();
 
@@ -64,22 +76,20 @@ export class XTwitterScraper {
       const stripped = String(q || "").trim();
       if (!stripped) continue;
       if (/^https?:\/\//i.test(stripped) || (stripped.includes("/") && stripped.includes("."))) {
-        const noTrail = stripped.replace(/\/+$/, "");
-        const hostPath = noTrail
+        const hostPath = stripped
+          .replace(/\/+$/, "")
           .replace(/^https?:\/\//i, "")
           .replace(/^www\./i, "");
-        for (const cand of [`https://${hostPath}`, hostPath]) {
-          if (!seen.has(cand)) {
-            seen.add(cand);
-            terms.push(cand);
-          }
+        if (hostPath && !seen.has(hostPath)) {
+          seen.add(hostPath);
+          terms.push(hostPath);
         }
       } else if (!seen.has(stripped)) {
         seen.add(stripped);
         terms.push(stripped);
       }
     }
-    if (terms.length === 0) return "https://claude.ai/referral";
+    if (terms.length === 0) return "claude.ai/referral";
     if (terms.length === 1) return terms[0];
     return terms.slice(0, 4).join(" OR ");
   }
@@ -263,53 +273,129 @@ export class XTwitterScraper {
     return posts;
   }
 
-  async _resetPlaywrightBrowser() {
-    if (this._livePage && !this._livePage.isClosed()) {
-      await this._livePage.close().catch(() => {});
+  _buildSessionEntries() {
+    const configured = Array.isArray(this.settings.xSessions)
+      ? this.settings.xSessions
+      : [];
+    const legacy = configured.length === 0;
+    const rawList = legacy ? [{}] : configured;
+    const entries = [];
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const raw = rawList[idx];
+      if (!raw || typeof raw !== "object") continue;
+      let authToken;
+      let ct0;
+      let username;
+      let password;
+      let email;
+      let storagePath;
+      if (legacy) {
+        authToken = this.settings.xAuthToken;
+        ct0 = this.settings.xCt0;
+        username = this.settings.xUsername;
+        password = this.settings.xPassword;
+        email = this.settings.xEmail;
+        storagePath = this.settings.xStorageStatePath;
+      } else {
+        authToken = raw.auth_token || raw.x_auth_token;
+        ct0 = raw.ct0 || raw.x_ct0;
+        username = raw.username || raw.x_username;
+        password = raw.password || raw.x_password;
+        email = raw.email || raw.x_email;
+        const pathRaw = raw.storage_state_path || raw.path;
+        storagePath = pathRaw
+          ? String(pathRaw)
+          : `auth_states/x_session_${idx + 1}.json`;
+      }
+      entries.push({
+        label: String(raw.label || `x-${idx + 1}`),
+        auth_token: String(authToken || "").trim() || null,
+        ct0: String(ct0 || "").trim() || null,
+        username: String(username || "").trim() || null,
+        password: String(password || "").trim() || null,
+        email: String(email || "").trim() || null,
+        storage_state_path: String(storagePath),
+      });
     }
-    this._livePage = null;
-    if (this._context) {
-      await this._context.close().catch(() => {});
-    }
-    this._context = null;
-    if (this._browser) {
-      await this._browser.close().catch(() => {});
-    }
-    this._browser = null;
+    return entries;
   }
 
-  async _ensurePlaywrightContext() {
-    if (this._context) return this._context;
+  _poolReady() {
+    if (!this.settings.xSessions?.length) {
+      return Boolean(
+        fs.existsSync(this.settings.xStorageStatePath) ||
+          this.settings.xAuthToken ||
+          (this.settings.xUsername && this.settings.xPassword)
+      );
+    }
+    return this._sessions.slots.some(
+      (slot) =>
+        Boolean(slot.data.auth_token) ||
+        Boolean(slot.data.username && slot.data.password) ||
+        fs.existsSync(String(slot.data.storage_state_path || ""))
+    );
+  }
+
+  async _resetPlaywrightBrowser(slot = null) {
+    const slots = slot ? [slot] : [...this._sessions.slots];
+    for (const item of slots) {
+      const idx = item.index;
+      const page = this._livePages.get(idx);
+      this._livePages.delete(idx);
+      if (page && !page.isClosed()) {
+        await page.close().catch(() => {});
+      }
+      const context = this._slotContexts.get(idx);
+      this._slotContexts.delete(idx);
+      if (context) {
+        await context.close().catch(() => {});
+      }
+      const browser = this._slotBrowsers.get(idx);
+      this._slotBrowsers.delete(idx);
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+    }
+  }
+
+  async _ensurePlaywrightContext(slot) {
+    const idx = slot.index;
+    if (this._slotContexts.has(idx)) return this._slotContexts.get(idx);
     const headlessOverride = this._forceHeaded ? false : null;
-    this._browser = await launchPlaywrightBrowser(this.settings, headlessOverride);
-    const hasState = fs.existsSync(this.settings.xStorageStatePath);
-    this._context = await this._browser.newContext({
-      ...(hasState ? { storageState: this.settings.xStorageStatePath } : {}),
+    const browser = await launchPlaywrightBrowser(
+      this.settings,
+      headlessOverride,
+      slot.proxyConfig || null
+    );
+    const storagePath = String(slot.data.storage_state_path || "");
+    const hasState = Boolean(storagePath) && fs.existsSync(storagePath);
+    const context = await browser.newContext({
+      ...(hasState ? { storageState: storagePath } : {}),
       viewport: { width: 1280, height: 900 },
       locale: "en-US",
       userAgent: DESKTOP_CHROME_UA,
     });
-    await this._context.addInitScript(() => {
+    await context.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
 
     if (!hasState) {
-      if (this.settings.xAuthToken) {
+      if (slot.data.auth_token) {
         const cookies = [];
         for (const domain of [".x.com", ".twitter.com"]) {
           cookies.push({
             name: "auth_token",
-            value: this.settings.xAuthToken,
+            value: slot.data.auth_token,
             domain,
             path: "/",
             httpOnly: true,
             secure: true,
             sameSite: "None",
           });
-          if (this.settings.xCt0) {
+          if (slot.data.ct0) {
             cookies.push({
               name: "ct0",
-              value: this.settings.xCt0,
+              value: slot.data.ct0,
               domain,
               path: "/",
               secure: true,
@@ -317,15 +403,24 @@ export class XTwitterScraper {
             });
           }
         }
-        await this._context.addCookies(cookies);
-      } else if (this.settings.xUsername && this.settings.xPassword) {
-        await this._loginWithCredentials(this._context);
+        await context.addCookies(cookies);
+      } else if (slot.data.username && slot.data.password) {
+        await this._loginWithCredentials(context, slot);
       }
     }
-    return this._context;
+    this._slotBrowsers.set(idx, browser);
+    this._slotContexts.set(idx, context);
+    return context;
   }
 
-  async _loginWithCredentials(context) {
+  async _loginWithCredentials(context, slot = null) {
+    const data = slot?.data || {};
+    const username = data.username || this.settings.xUsername || "";
+    const password = data.password || this.settings.xPassword || "";
+    const email = data.email || this.settings.xEmail || username;
+    const storagePath = String(
+      data.storage_state_path || this.settings.xStorageStatePath
+    );
     const page = await context.newPage();
     try {
       await page.goto("https://x.com/i/flow/login", {
@@ -334,7 +429,7 @@ export class XTwitterScraper {
       });
       const userInput = page.locator('input[autocomplete="username"]');
       await userInput.waitFor({ timeout: 15000 });
-      await userInput.fill(this.settings.xUsername || "");
+      await userInput.fill(username);
       await userInput.press("Enter");
       await page.waitForTimeout(2000);
 
@@ -350,14 +445,14 @@ export class XTwitterScraper {
 
       const altInput = page.locator('input[data-testid="ocfEnterTextTextInput"]');
       if ((await altInput.count()) > 0) {
-        await altInput.fill(this.settings.xEmail || this.settings.xUsername || "");
+        await altInput.fill(email);
         await altInput.press("Enter");
         await page.waitForTimeout(2000);
       }
 
       const pwdInput = page.locator('input[name="password"]');
       await pwdInput.waitFor({ timeout: 12000 });
-      await pwdInput.fill(this.settings.xPassword || "");
+      await pwdInput.fill(password);
       await pwdInput.press("Enter");
       await page.waitForTimeout(4000);
 
@@ -373,8 +468,8 @@ export class XTwitterScraper {
         throw new Error("Login X gagal (masih di halaman login).");
       }
 
-      fs.mkdirSync(path.dirname(this.settings.xStorageStatePath), { recursive: true });
-      await context.storageState({ path: this.settings.xStorageStatePath });
+      fs.mkdirSync(path.dirname(storagePath), { recursive: true });
+      await context.storageState({ path: storagePath });
     } finally {
       await page.close();
     }
@@ -438,11 +533,14 @@ export class XTwitterScraper {
     return false;
   }
 
-  async _scrapeXLiveTab(context, targetUrl, label, rawQuery) {
-    const isFirstLoad = !this._livePage || this._livePage.isClosed();
+  async _scrapeXLiveTab(context, targetUrl, label, rawQuery, slot) {
+    const slotKey = slot.index;
+    let page = this._livePages.get(slotKey);
+    const isFirstLoad = !page || page.isClosed();
     if (isFirstLoad) {
-      this._livePage = await context.newPage();
-      this._livePage.on("response", (response) => {
+      page = await context.newPage();
+      this._livePages.set(slotKey, page);
+      page.on("response", (response) => {
         try {
           if (response.request().isNavigationRequest()) {
             this._liveDocStatuses.push([response.status(), response.url()]);
@@ -468,7 +566,6 @@ export class XTwitterScraper {
       });
     }
 
-    const page = this._livePage;
     this._liveGraphqlPosts = [];
     this._liveResponseTasks = [];
     this._liveStatuses = [];
@@ -515,7 +612,7 @@ export class XTwitterScraper {
 
       await page
         .waitForSelector(
-          'article[data-testid="tweet"], [data-testid="emptyState"], input[name="text"]',
+          'article, [data-testid="emptyState"], input[name="text"]',
           { timeout: waitSelMs }
         )
         .catch(() => {});
@@ -543,7 +640,7 @@ export class XTwitterScraper {
         ) {
           this._attemptedRelogin = true;
           await context.clearCookies();
-          await this._loginWithCredentials(context);
+          await this._loginWithCredentials(context, slot);
           await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
           await page.waitForTimeout(1500);
           if (this._liveResponseTasks.length > 0) {
@@ -554,16 +651,27 @@ export class XTwitterScraper {
         }
       }
 
-      let articles = await page.$$eval('article[data-testid="tweet"]', (els) =>
+      let articles = await page.$$eval("article", (els) =>
         els.slice(0, 20).map((el) => {
           const textEl = el.querySelector('[data-testid="tweetText"]');
           const timeEl = el.querySelector("time");
-          const timeLink = el.querySelector('a[href*="/status/"]');
+          const statusAnchors = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+          const timeLink =
+            statusAnchors.find((a) => /\/status\/\d+/.test(a.href)) || statusAnchors[0];
           const links = Array.from(el.querySelectorAll("a[href]")).map((a) => a.href);
+          let text = textEl ? textEl.innerText : "";
+          if (!text) {
+            const lines = String(el.innerText || "")
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            text = lines.slice(3).join("\n") || lines.join("\n");
+          }
           return {
-            text: textEl ? textEl.innerText : el.innerText,
+            text,
             href: timeLink ? timeLink.href : "",
             datetime: timeEl ? timeEl.getAttribute("datetime") : "",
+            timeText: timeLink ? (timeLink.innerText || "").trim() : "",
             links,
           };
         })
@@ -580,16 +688,27 @@ export class XTwitterScraper {
             if (this._liveResponseTasks.length > 0) {
               await Promise.allSettled(this._liveResponseTasks);
             }
-            articles = await page.$$eval('article[data-testid="tweet"]', (els) =>
+            articles = await page.$$eval("article", (els) =>
               els.slice(0, 20).map((el) => {
                 const textEl = el.querySelector('[data-testid="tweetText"]');
                 const timeEl = el.querySelector("time");
-                const timeLink = el.querySelector('a[href*="/status/"]');
+                const statusAnchors = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+                const timeLink =
+                  statusAnchors.find((a) => /\/status\/\d+/.test(a.href)) || statusAnchors[0];
                 const links = Array.from(el.querySelectorAll("a[href]")).map((a) => a.href);
+                let text = textEl ? textEl.innerText : "";
+                if (!text) {
+                  const lines = String(el.innerText || "")
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .filter(Boolean);
+                  text = lines.slice(3).join("\n") || lines.join("\n");
+                }
                 return {
-                  text: textEl ? textEl.innerText : el.innerText,
+                  text,
                   href: timeLink ? timeLink.href : "",
                   datetime: timeEl ? timeEl.getAttribute("datetime") : "",
+                  timeText: timeLink ? (timeLink.innerText || "").trim() : "",
                   links,
                 };
               })
@@ -634,6 +753,7 @@ export class XTwitterScraper {
         const author = `@${parts[0].replace(/\/+$/, "").split("/").pop()}`;
         const textVal = String(item.text || "");
         const header = (textVal.split(/\r?\n/)[0] || "").slice(0, 60);
+        const timeRaw = String(item.datetime || item.timeText || "").trim();
         domPosts.push({
           platform: Platform.X,
           postId,
@@ -642,7 +762,7 @@ export class XTwitterScraper {
           text: textVal,
           candidateUrls: item.links || [],
           sourceContext: label,
-          createdAt: parseSocialTimestamp(item.datetime || "", header),
+          createdAt: parseSocialTimestamp(timeRaw, header),
         });
       }
       if (domPosts.length > 0) {
@@ -660,10 +780,15 @@ export class XTwitterScraper {
       }
       return domPosts;
     } catch (err) {
-      if (this._livePage && !this._livePage.isClosed()) {
-        await this._livePage.close().catch(() => {});
+      try {
+        const currentPage = this._livePages.get(slotKey);
+        if (currentPage && !currentPage.isClosed()) {
+          await currentPage.close().catch(() => {});
+        }
+      } catch {
+        // ignore
       }
-      this._livePage = null;
+      this._livePages.delete(slotKey);
       throw err;
     }
   }
@@ -672,66 +797,133 @@ export class XTwitterScraper {
     const now = Date.now();
     if (now < this._rateLimitUntilMs) return [];
 
-    const context = await this._ensurePlaywrightContext();
     const collected = new Map();
-    const fastQuery = this._buildFastQuery();
-    const searchUrl = `https://x.com/search?q=${encodeURIComponent(
-      fastQuery
-    )}&src=typed_query&f=live`;
+    let attemptedAny = false;
+    let lastErr = null;
 
-    try {
-      for (const p of await this._scrapeXLiveTab(
-        context,
-        searchUrl,
-        `fast:${fastQuery}`,
-        fastQuery
+    // Rotate through available session slots; a failing/empty slot is cooled down.
+    for (let attempt = 0; attempt < Math.max(1, this._sessions.length); attempt += 1) {
+      const slot = this._sessions.acquire();
+      if (!slot) break;
+      attemptedAny = true;
+
+      let context;
+      try {
+        context = await this._ensurePlaywrightContext(slot);
+      } catch (err) {
+        this._sessions.markFailure(slot, `browser launch: ${err?.message || err}`);
+        lastErr = err;
+        continue;
+      }
+
+      const fastQuery = this._buildFastQuery();
+      const rawQuery = this.settings.fastMode
+        ? fastQuery
+        : (this.settings.searchQueries || [])[this._queryCursor % Math.max(1, (this.settings.searchQueries || []).length)] || fastQuery;
+      if (!this.settings.fastMode && (this.settings.searchQueries || []).length > 0) {
+        this._queryCursor =
+          (this._queryCursor + 1) % this.settings.searchQueries.length;
+      }
+      const searchUrl = `https://x.com/search?q=${encodeURIComponent(
+        rawQuery
+      )}&src=typed_query&f=live`;
+      const slotPosts = new Map();
+      let slotErr = null;
+      try {
+        for (const p of await this._scrapeXLiveTab(
+          context,
+          searchUrl,
+          `fast:${rawQuery}`,
+          rawQuery,
+          slot
+        )) {
+          slotPosts.set(p.postId, p);
+        }
+      } catch (err) {
+        slotErr = err;
+      }
+
+      const hasDisplay = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+      if (
+        slotPosts.size === 0 &&
+        !this._forceHeaded &&
+        this.settings.playwrightHeadless &&
+        hasDisplay
+      ) {
+        console.warn(
+          "[X] Mode headless mengembalikan 0 tweet / ditolak; beralih otomatis ke Chromium desktop non-headless..."
+        );
+        this._forceHeaded = true;
+        this._rateLimitUntilMs = 0;
+        await this._resetPlaywrightBrowser(slot);
+        try {
+          context = await this._ensurePlaywrightContext(slot);
+          for (const p of await this._scrapeXLiveTab(
+            context,
+            searchUrl,
+            `fast:${rawQuery}`,
+            rawQuery,
+            slot
+          )) {
+            slotPosts.set(p.postId, p);
+          }
+          slotErr = null;
+        } catch (headedErr) {
+          slotErr = headedErr;
+        }
+      }
+
+      if (slotPosts.size > 0) {
+        for (const [id, post] of slotPosts.entries()) collected.set(id, post);
+        this._sessions.markSuccess(slot);
+        break;
+      }
+
+      if (slotErr) {
+        const reason = String(slotErr?.message || slotErr);
+        const lower = reason.toLowerCase();
+        const cooldown = ["429", "rate limit", "rate-limit", "login", "captcha", "blocked"].some(
+          (kw) => lower.includes(kw)
+        )
+          ? 600
+          : null;
+        this._sessions.markFailure(slot, reason, cooldown);
+        lastErr = slotErr;
+      } else {
+        this._sessions.recordEmpty(slot, "0 tweet", 2);
+        console.warn(`[X] Sesi ${slot.label} mengembalikan 0 tweet.`);
+      }
+    }
+
+    if (collected.size > 0) return [...collected.values()];
+
+    if (!attemptedAny) {
+      if (this._sessions.allCooling()) {
+        console.info(
+          `[X] Semua sesi sedang cooldown (${this._sessions.statusSummary()}); scan dilewati.`
+        );
+      }
+      return [];
+    }
+
+    if (this.settings.webSearchFallback) {
+      const errorText = lastErr ? String(lastErr?.message || lastErr) : "0 tweet";
+      console.warn(
+        `[X] Playwright gagal (${errorText}); beralih ke Web Index Fallback.`
+      );
+      for (const p of await this._fallback.fetch(
+        this.settings.searchQueries,
+        this.settings.requestTimeoutSeconds * 1000
       )) {
         collected.set(p.postId, p);
       }
-    } catch (err) {
-      let activeErr = err;
-      if (String(err?.message || err).includes("ERR_HTTP_RESPONSE_CODE_FAILURE")) {
-        const hasDisplay = Boolean(
-          process.env.DISPLAY || process.env.WAYLAND_DISPLAY
-        );
-        if (!this._forceHeaded && this.settings.playwrightHeadless && hasDisplay) {
-          console.warn(
-            "[X] Mode headless ditolak (403); beralih otomatis ke Chromium desktop non-headless..."
-          );
-          this._forceHeaded = true;
-          this._rateLimitUntilMs = 0;
-          await this._resetPlaywrightBrowser();
-          const headedCtx = await this._ensurePlaywrightContext();
-          try {
-            for (const p of await this._scrapeXLiveTab(
-              headedCtx,
-              searchUrl,
-              `fast:${fastQuery}`,
-              fastQuery
-            )) {
-              collected.set(p.postId, p);
-            }
-            return [...collected.values()];
-          } catch (headedErr) {
-            activeErr = headedErr;
-          }
-        }
-        if (this.settings.webSearchFallback) {
-          console.warn(`[X] Cooldown / fallback ke Web Index: ${activeErr.message}`);
-          for (const p of await this._fallback.fetch(
-            this.settings.searchQueries,
-            this.settings.requestTimeoutSeconds * 1000
-          )) {
-            collected.set(p.postId, p);
-          }
-        } else {
-          throw activeErr;
-        }
-      } else {
-        throw err;
-      }
+      return [...collected.values()];
     }
-    return [...collected.values()];
+    if (lastErr) throw lastErr;
+    if (this.settings.fastMode) {
+      throw new Error("X Playwright mengembalikan 0 tweet tanpa fallback");
+    }
+    return [];
   }
 
   async fetchRecentPosts() {
@@ -739,10 +931,7 @@ export class XTwitterScraper {
     if (!ready) return [];
 
     let posts = [];
-    const hasPwCreds =
-      fs.existsSync(this.settings.xStorageStatePath) ||
-      this.settings.xAuthToken ||
-      (this.settings.xUsername && this.settings.xPassword);
+    const hasPwCreds = this._poolReady();
 
     if (this.settings.xBearerToken) {
       posts = await this._fetchViaApiV2();
@@ -788,17 +977,6 @@ export class XTwitterScraper {
   }
 
   async close() {
-    if (this._livePage && !this._livePage.isClosed()) {
-      await this._livePage.close().catch(() => {});
-      this._livePage = null;
-    }
-    if (this._context) {
-      await this._context.close().catch(() => {});
-      this._context = null;
-    }
-    if (this._browser) {
-      await this._browser.close().catch(() => {});
-      this._browser = null;
-    }
+    await this._resetPlaywrightBrowser();
   }
 }

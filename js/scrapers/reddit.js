@@ -1,6 +1,11 @@
 import { parseSocialTimestamp } from "../extractor.js";
 import { Platform } from "../models.js";
-import { decodeHtmlEntities, launchPlaywrightBrowser, resolvePostShortUrls } from "./base.js";
+import {
+  DESKTOP_CHROME_UA,
+  decodeHtmlEntities,
+  launchPlaywrightBrowser,
+  resolvePostShortUrls,
+} from "./base.js";
 import { unwrapBingUrl } from "./web_fallback.js";
 
 const HREF_RE = /href=["']([^"']+)["']/gi;
@@ -20,6 +25,9 @@ export class RedditScraper {
     this._browser = null;
     this._context = null;
     this._playwrightUnavailable = false;
+    this._forceHeaded = false;
+    this._subCursor = 0;
+    this._mirrorSubCursor = 0;
     this._lastFetchMs = 0;
     this._queryCursor = 0;
     this._activeMode =
@@ -355,79 +363,197 @@ export class RedditScraper {
     return [];
   }
 
-  async _fetchViaPlaywrightOldReddit(queries) {
-    if (!queries || queries.length === 0 || this._playwrightUnavailable) return [];
+  async _resetRedditBrowser() {
+    if (this._context) {
+      await this._context.close().catch(() => {});
+      this._context = null;
+    }
+    if (this._browser) {
+      await this._browser.close().catch(() => {});
+      this._browser = null;
+    }
+  }
+
+  async _ensureRedditContext() {
+    if (this._context) return this._context;
+    const headlessOverride = this._forceHeaded ? false : null;
+    this._browser = await launchPlaywrightBrowser(this.settings, headlessOverride);
+    this._context = await this._browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      locale: "en-US",
+      userAgent: DESKTOP_CHROME_UA,
+    });
+    return this._context;
+  }
+
+  static _isRedditHost(href) {
     try {
-      if (!this._context) {
-        this._browser = await launchPlaywrightBrowser(this.settings);
-        this._context = await this._browser.newContext({
-          viewport: { width: 1280, height: 900 },
-        });
-      }
+      const host = new URL(href).hostname.toLowerCase();
+      return (
+        host === "reddit.com" ||
+        host.endsWith(".reddit.com") ||
+        host.endsWith(".redd.it") ||
+        host.endsWith(".redditstatic.com") ||
+        host.endsWith(".redditmedia.com")
+      );
     } catch {
-      this._playwrightUnavailable = true;
-      return [];
+      return true;
+    }
+  }
+
+  async _scrapeRedditSubreddits(context, subs) {
+    const page = await context.newPage();
+    const collected = new Map();
+    try {
+      for (const sub of subs) {
+        let items = [];
+        try {
+          const resp = await page.goto(`https://www.reddit.com/r/${sub}/new/`, {
+            waitUntil: "domcontentloaded",
+            timeout: 20000,
+          });
+          if (resp && [403, 429].includes(resp.status())) {
+            continue;
+          }
+          await page
+            .waitForSelector("shreddit-post", { timeout: 7000 })
+            .catch(() => {});
+          await page
+            .waitForFunction(
+              () => document.querySelectorAll("shreddit-post").length >= 5,
+              { timeout: 4000 }
+            )
+            .catch(() => {});
+          await page.waitForTimeout(500);
+          items = await page.$$eval("shreddit-post", (els) =>
+            els.slice(0, 30).map((el) => {
+              const links = Array.from(el.querySelectorAll("a[href]")).map(
+                (a) => a.href
+              );
+              return {
+                postUrl:
+                  el.getAttribute("content-href") ||
+                  el.getAttribute("permalink") ||
+                  "",
+                rawId: el.getAttribute("id") || "",
+                author: el.getAttribute("author") || "",
+                title: el.getAttribute("post-title") || "",
+                sub:
+                  el.getAttribute("subreddit-prefixed-name") ||
+                  el.getAttribute("subreddit-name") ||
+                  "",
+                created: el.getAttribute("created-timestamp") || "",
+                text: el.innerText || "",
+                links,
+              };
+            })
+          );
+        } catch {
+          continue;
+        }
+
+        for (const item of items) {
+          let postUrl = String(item.postUrl || "").trim();
+          if (postUrl.startsWith("/")) {
+            postUrl = `https://www.reddit.com${postUrl}`;
+          }
+          postUrl = postUrl.split("?")[0];
+          if (!/^https?:\/\//i.test(postUrl) || !postUrl.includes("/comments/")) {
+            continue;
+          }
+          const postId =
+            String(item.rawId || "").replace(/^t3_/, "") ||
+            postUrl.replace(/\/+$/, "").split("/comments/")[1]?.split("/")[0] ||
+            postUrl;
+          if (collected.has(postId)) continue;
+
+          const authorRaw = String(item.author || "unknown").trim();
+          const sub =
+            String(item.sub || "").trim() ||
+            (String(sub || "").startsWith("r/") ? `r/${sub}` : `r/${sub}`);
+          const text = String(item.text || item.title || "").trim();
+          const candidateUrls = [
+            ...new Set(
+              (item.links || [])
+                .filter((u) => /^https?:\/\//i.test(u))
+                .filter((u) => !RedditScraper._isRedditHost(u))
+            ),
+          ];
+
+          collected.set(postId, {
+            platform: Platform.REDDIT,
+            postId,
+            postUrl,
+            author: authorRaw.startsWith("u/") ? authorRaw : `u/${authorRaw}`,
+            text,
+            candidateUrls,
+            sourceContext: sub,
+            createdAt: item.created
+              ? parseSocialTimestamp(item.created)
+              : null,
+          });
+        }
+      }
+    } finally {
+      await page.close().catch(() => {});
+    }
+    return [...collected.values()];
+  }
+
+  async _fetchViaRedditBrowser() {
+    const subs = this.settings.redditSubreddits || [];
+    if (!subs.length || this._playwrightUnavailable) return [];
+    const chosen = [subs[0]];
+    if (subs.length > 1) {
+      chosen.push(subs[1 + (this._subCursor % (subs.length - 1))]);
+      this._subCursor += 1;
     }
 
-    const query = queries[this._queryCursor % queries.length];
-    const cleanQ = query.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-    const page = await this._context.newPage();
     try {
-      const searchUrl = `https://old.reddit.com/search?q=${encodeURIComponent(
-        cleanQ
-      )}&sort=new&t=day`;
-      await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
-      await page.waitForTimeout(1500);
-      const items = await page.$$eval(".search-result-link", (els) =>
-        els.slice(0, 20).map((el) => {
-          const titleEl = el.querySelector("a.search-title");
-          const commentsEl = el.querySelector("a.search-comments");
-          const authorEl = el.querySelector("a.author");
-          const subEl = el.querySelector("a.search-subreddit-link");
-          const timeEl = el.querySelector("time");
-          const bodyEl = el.querySelector(".search-result-body");
-          const links = Array.from(el.querySelectorAll("a[href]")).map((a) => a.href);
-          return {
-            title: titleEl ? titleEl.innerText : "",
-            titleHref: titleEl ? titleEl.href : "",
-            commentsHref: commentsEl ? commentsEl.href : "",
-            author: authorEl ? authorEl.innerText : "unknown",
-            sub: subEl ? subEl.innerText : "",
-            datetime: timeEl ? timeEl.getAttribute("datetime") : "",
-            body: bodyEl ? bodyEl.innerText : "",
-            links,
-          };
-        })
+      let posts = await this._scrapeRedditSubreddits(
+        await this._ensureRedditContext(),
+        chosen
       );
-      const posts = [];
-      for (const item of items) {
-        const postUrl = String(item.commentsHref || item.titleHref || "").split("?")[0];
-        if (!postUrl.includes("reddit.com")) continue;
-        const postId = postUrl.replace(/\/+$/, "").split("/").pop();
-        if (!postId) continue;
-        const candUrls = (item.links || []).filter((u) => !String(u).includes("reddit.com"));
-        if (item.titleHref && !String(item.titleHref).includes("reddit.com")) {
-          candUrls.push(String(item.titleHref));
-        }
-        const sub = String(item.sub || "").trim();
-        const author = String(item.author || "unknown").trim();
-        posts.push({
-          platform: Platform.REDDIT,
-          postId,
-          postUrl,
-          author: author.startsWith("u/") ? author : `u/${author}`,
-          text: `${item.title || ""}\n${item.body || ""}`.trim(),
-          candidateUrls: candUrls,
-          sourceContext: sub.startsWith("r/") ? sub : sub ? `r/${sub}` : "",
-          createdAt: item.datetime ? parseSocialTimestamp(item.datetime) : null,
-        });
+      const hasDisplay = Boolean(
+        process.env.DISPLAY || process.env.WAYLAND_DISPLAY
+      );
+      if (
+        posts.length === 0 &&
+        !this._forceHeaded &&
+        this.settings.playwrightHeadless &&
+        hasDisplay
+      ) {
+        console.warn(
+          "[Reddit] Headless tidak mendapat postingan (JS challenge); beralih otomatis ke Chromium desktop non-headless..."
+        );
+        this._forceHeaded = true;
+        await this._resetRedditBrowser();
+        posts = await this._scrapeRedditSubreddits(
+          await this._ensureRedditContext(),
+          chosen
+        );
       }
-      if (posts.length > 0) this._activeMode = "Reddit Playwright (old.reddit.com)";
+      if (posts.length > 0) {
+        this._activeMode = "Reddit Playwright (Chrome)";
+      }
       return posts;
-    } catch {
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (
+        msg.includes("Playwright") ||
+        msg.includes("Executable") ||
+        msg.includes("Cannot find module") ||
+        msg.includes("ERR_MODULE_NOT_FOUND") ||
+        msg.includes("missing dependencies")
+      ) {
+        this._playwrightUnavailable = true;
+        console.warn(
+          `[Reddit] Playwright/Chrome tidak tersedia (${msg.split("\n")[0]}); beralih ke mirror publik.`
+        );
+      } else {
+        console.warn(`[Reddit] Playwright scrape gagal: ${msg}`);
+      }
       return [];
-    } finally {
-      await page.close();
     }
   }
 
@@ -520,17 +646,19 @@ export class RedditScraper {
       }
     }
 
-    if (!useJson && !rssSearchOk) {
-      const mirrorPosts = await this._fetchMirrors(queries);
-      for (const p of mirrorPosts) collected.set(p.postId, p);
+    if (!useJson && collected.size === 0) {
+      const pwPosts = await this._fetchViaRedditBrowser();
+      for (const p of pwPosts) collected.set(p.postId, p);
 
-      if (collected.size === 0 && !this._playwrightUnavailable) {
-        const pwPosts = await this._fetchViaPlaywrightOldReddit(queries);
-        for (const p of pwPosts) collected.set(p.postId, p);
+      if (collected.size === 0) {
+        const mirrorPosts = await this._fetchMirrors(queries);
+        for (const p of mirrorPosts) collected.set(p.postId, p);
       }
       if (queries.length > 0) {
         this._queryCursor = (this._queryCursor + 1) % queries.length;
       }
+    } else if (!useJson && queries.length > 0) {
+      this._queryCursor = (this._queryCursor + 1) % queries.length;
     }
 
     const posts = [...collected.values()];

@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node js/main.js",
     "diagnose": "node js/diagnose.js",
+    "ai:check": "node js/ai_check.js",
     "test": "node --test js/tests/*.test.js"
   },
   "dependencies": {

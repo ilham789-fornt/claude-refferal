@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -51,6 +52,34 @@ def _get_csv(name: str, default: list[str]) -> list[str]:
     if raw is None or not raw.strip():
         return list(default)
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _get_json_list(name: str, key: str | None = None) -> list:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if isinstance(parsed, dict) and key:
+        parsed = parsed.get(key, [])
+    return parsed if isinstance(parsed, list) else []
+
+
+def _get_session_pool(name: str) -> list[dict]:
+    items = _get_json_list(name, key="sessions")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _get_proxy_pool(name: str) -> list[str]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        return [str(item).strip() for item in _get_json_list(name) if str(item).strip()]
+    parts = re.split(r"[\n,]+", raw)
+    return [item.strip() for item in parts if item.strip()]
 
 
 @dataclass(slots=True)
@@ -106,6 +135,8 @@ class Settings:
     x_nitter_base_url: str | None = None
     x_scan_home: bool = True
     x_watch_profiles: list[str] = field(default_factory=list)
+    x_sessions: list[dict] = field(default_factory=list)
+    x_proxies: list[str] = field(default_factory=list)
 
     threads_enabled: bool = True
     threads_access_token: str | None = None
@@ -117,6 +148,9 @@ class Settings:
     threads_storage_state_path: Path = Path("auth_states/threads_state.json")
     threads_scan_home: bool = True
     threads_watch_profiles: list[str] = field(default_factory=list)
+    threads_sessions: list[dict] = field(default_factory=list)
+    threads_proxies: list[str] = field(default_factory=list)
+    session_cooldown_seconds: int = 300
 
     web_search_fallback: bool = True
     playwright_headless: bool = True
@@ -142,6 +176,11 @@ class Settings:
     )
     github_enabled: bool = True
     github_token: str | None = None
+
+    bozrouter_api_key: str | None = None
+    bozrouter_base_url: str = "https://api.bozrouter.com/v1"
+    bozrouter_model: str = "deepseek-v4.1-flash-1214"
+    bozrouter_web_discovery: bool = False
 
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash-lite"
@@ -235,6 +274,8 @@ class Settings:
             x_watch_profiles=[
                 p.lstrip("@") for p in _get_csv("X_WATCH_PROFILES", [])
             ],
+            x_sessions=_get_session_pool("X_SESSION_POOL"),
+            x_proxies=_get_proxy_pool("X_PROXY_POOL"),
             threads_enabled=_get_bool("THREADS_ENABLED", True),
             threads_access_token=os.getenv("THREADS_ACCESS_TOKEN", "").strip() or None,
             threads_username=os.getenv("THREADS_USERNAME", "").strip() or None,
@@ -249,6 +290,9 @@ class Settings:
             threads_watch_profiles=[
                 p.lstrip("@") for p in _get_csv("THREADS_WATCH_PROFILES", [])
             ],
+            threads_sessions=_get_session_pool("THREADS_SESSION_POOL"),
+            threads_proxies=_get_proxy_pool("THREADS_PROXY_POOL"),
+            session_cooldown_seconds=_get_int("SESSION_COOLDOWN_SECONDS", 300, minimum=30),
             web_search_fallback=_get_bool("WEB_SEARCH_FALLBACK", True),
             playwright_headless=_get_bool("PLAYWRIGHT_HEADLESS", True),
             request_timeout_seconds=_get_int("REQUEST_TIMEOUT_SECONDS", 15, minimum=3),
@@ -274,6 +318,16 @@ class Settings:
             ),
             github_enabled=_get_bool("GITHUB_ENABLED", True),
             github_token=os.getenv("GITHUB_TOKEN", "").strip() or None,
+            bozrouter_api_key=os.getenv("BOZROUTER_API_KEY", "").strip() or None,
+            bozrouter_base_url=os.getenv(
+                "BOZROUTER_BASE_URL", "https://api.bozrouter.com/v1"
+            )
+            .strip()
+            .rstrip("/"),
+            bozrouter_model=os.getenv(
+                "BOZROUTER_MODEL", "deepseek-v4.1-flash-1214"
+            ).strip(),
+            bozrouter_web_discovery=_get_bool("BOZROUTER_WEB_DISCOVERY", False),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip() or None,
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip(),
             gemini_ai_extractor=_get_bool("GEMINI_AI_EXTRACTOR", True),

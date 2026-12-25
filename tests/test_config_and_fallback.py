@@ -247,7 +247,12 @@ class RedditFallbackAsyncTests(unittest.IsolatedAsyncioTestCase):
         settings = Settings(telegram_bot_token="tok", resolve_short_urls=False)
         scraper = RedditScraper(settings)
         scraper._client = _DummyClient()  # type: ignore[assignment]
-        posts = await scraper.fetch_recent_posts()
+
+        async def _no_browser() -> list:
+            return []
+
+        with patch.object(scraper, "_fetch_via_reddit_browser", new=_no_browser):
+            posts = await scraper.fetch_recent_posts()
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0].post_id, "as1")
         self.assertIn("Arctic Shift", scraper.status_summary()[1])
@@ -303,7 +308,12 @@ class RedditFallbackAsyncTests(unittest.IsolatedAsyncioTestCase):
         settings = Settings(telegram_bot_token="tok", resolve_short_urls=False)
         scraper = RedditScraper(settings)
         scraper._client = _LoopClient()  # type: ignore[assignment]
-        posts = await scraper.fetch_recent_posts()
+
+        async def _no_browser() -> list:
+            return []
+
+        with patch.object(scraper, "_fetch_via_reddit_browser", new=_no_browser):
+            posts = await scraper.fetch_recent_posts()
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0].post_id, "pp1")
         self.assertIn("PullPush", scraper.status_summary()[1])
@@ -372,7 +382,7 @@ class RedditFallbackAsyncTests(unittest.IsolatedAsyncioTestCase):
         scraper = XTwitterScraper(settings)
         self.assertEqual(
             scraper._build_fast_query(),
-            "https://claude.ai/referral OR claude.ai/referral",
+            "claude.ai/referral",
         )
 
     def test_x_extracts_url_from_link_preview_card_without_text_url(self) -> None:
@@ -427,7 +437,7 @@ class RedditFallbackAsyncTests(unittest.IsolatedAsyncioTestCase):
         class _DummyContext:
             pass
 
-        async def _fake_ctx():
+        async def _fake_ctx(*args, **kwargs):
             return _DummyContext()
 
         async def _fail_live(*args, **kwargs):

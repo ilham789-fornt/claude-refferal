@@ -8,14 +8,20 @@ import {
   resolvePostShortUrls,
 } from "./base.js";
 import { WebIndexFallback } from "./web_fallback.js";
+import { SessionPool } from "./session_pool.js";
 
 export class ThreadsScraper {
   constructor(settings) {
     this.settings = settings;
     this.platform = Platform.THREADS;
-    this._browser = null;
-    this._context = null;
+    this._slotBrowsers = new Map();
+    this._slotContexts = new Map();
     this._livePages = new Map();
+    this._sessions = new SessionPool(
+      this._buildSessionEntries(),
+      this.settings.threadsProxies || [],
+      this.settings.sessionCooldownSeconds || 300
+    );
     this._lastSecondaryMs = 0;
     this._queryCursor = 0;
     this._playwrightUnavailable = false;
@@ -26,6 +32,12 @@ export class ThreadsScraper {
     if (!this.settings.threadsEnabled) return [false, "Dinonaktifkan di .env"];
     if (this.settings.threadsAccessToken) {
       return [true, "Aktif (Threads Graph API)"];
+    }
+    if (this.settings.threadsSessions?.length && this._sessions.length > 0) {
+      return [
+        true,
+        `Aktif (Playwright pool: ${this._sessions.length} sesi; ${this._sessions.statusSummary()})`,
+      ];
     }
     if (fs.existsSync(this.settings.threadsStorageStatePath)) {
       return [
@@ -85,46 +97,140 @@ export class ThreadsScraper {
     return posts;
   }
 
-  async _ensurePlaywrightContext() {
-    if (this._context) return this._context;
-    this._browser = await launchPlaywrightBrowser(this.settings);
-    const hasState = fs.existsSync(this.settings.threadsStorageStatePath);
-    this._context = await this._browser.newContext({
-      ...(hasState ? { storageState: this.settings.threadsStorageStatePath } : {}),
+  _buildSessionEntries() {
+    const configured = Array.isArray(this.settings.threadsSessions)
+      ? this.settings.threadsSessions
+      : [];
+    const legacy = configured.length === 0;
+    const rawList = legacy ? [{}] : configured;
+    const entries = [];
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const raw = rawList[idx];
+      if (!raw || typeof raw !== "object") continue;
+      let sessionid;
+      let csrftoken;
+      let dsUserId;
+      let username;
+      let password;
+      let storagePath;
+      if (legacy) {
+        sessionid = this.settings.threadsSessionid;
+        csrftoken = this.settings.threadsCsrftoken;
+        dsUserId = this.settings.threadsDsUserId;
+        username = this.settings.threadsUsername;
+        password = this.settings.threadsPassword;
+        storagePath = this.settings.threadsStorageStatePath;
+      } else {
+        sessionid = raw.sessionid || raw.threads_sessionid;
+        csrftoken = raw.csrftoken || raw.threads_csrftoken;
+        dsUserId = raw.ds_user_id || raw.threads_ds_user_id;
+        username = raw.username || raw.threads_username;
+        password = raw.password || raw.threads_password;
+        const pathRaw = raw.storage_state_path || raw.path;
+        storagePath = pathRaw
+          ? String(pathRaw)
+          : `auth_states/threads_session_${idx + 1}.json`;
+      }
+      entries.push({
+        label: String(raw.label || `threads-${idx + 1}`),
+        sessionid: String(sessionid || "").trim() || null,
+        csrftoken: String(csrftoken || "").trim() || null,
+        ds_user_id: String(dsUserId || "").trim() || null,
+        username: String(username || "").trim() || null,
+        password: String(password || "").trim() || null,
+        storage_state_path: String(storagePath),
+      });
+    }
+    return entries;
+  }
+
+  _poolReady() {
+    if (!this.settings.threadsSessions?.length) {
+      return Boolean(
+        fs.existsSync(this.settings.threadsStorageStatePath) ||
+          this.settings.threadsSessionid ||
+          (this.settings.threadsUsername && this.settings.threadsPassword)
+      );
+    }
+    return this._sessions.slots.some(
+      (slot) =>
+        Boolean(slot.data.sessionid) ||
+        Boolean(slot.data.username && slot.data.password) ||
+        fs.existsSync(String(slot.data.storage_state_path || ""))
+    );
+  }
+
+  async _resetPlaywrightBrowser(slot = null) {
+    const slots = slot ? [slot] : [...this._sessions.slots];
+    for (const item of slots) {
+      const idx = item.index;
+      for (const key of [...this._livePages.keys()]) {
+        if (!key.startsWith(`${idx}::`)) continue;
+        const page = this._livePages.get(key);
+        this._livePages.delete(key);
+        if (page && !page.isClosed()) {
+          await page.close().catch(() => {});
+        }
+      }
+      const context = this._slotContexts.get(idx);
+      this._slotContexts.delete(idx);
+      if (context) {
+        await context.close().catch(() => {});
+      }
+      const browser = this._slotBrowsers.get(idx);
+      this._slotBrowsers.delete(idx);
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+    }
+  }
+
+  async _ensurePlaywrightContext(slot) {
+    const idx = slot.index;
+    if (this._slotContexts.has(idx)) return this._slotContexts.get(idx);
+    const browser = await launchPlaywrightBrowser(
+      this.settings,
+      null,
+      slot.proxyConfig || null
+    );
+    const storagePath = String(slot.data.storage_state_path || "");
+    const hasState = Boolean(storagePath) && fs.existsSync(storagePath);
+    const context = await browser.newContext({
+      ...(hasState ? { storageState: storagePath } : {}),
       viewport: { width: 1280, height: 900 },
       userAgent: DESKTOP_CHROME_UA,
     });
-    await this._context.addInitScript(() => {
+    await context.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
 
     if (!hasState) {
-      if (this.settings.threadsSessionid) {
+      if (slot.data.sessionid) {
         const cookies = [];
         for (const domain of [".threads.com", ".threads.net"]) {
           cookies.push({
             name: "sessionid",
-            value: this.settings.threadsSessionid,
+            value: slot.data.sessionid,
             domain,
             path: "/",
             httpOnly: true,
             secure: true,
             sameSite: "None",
           });
-          if (this.settings.threadsCsrftoken) {
+          if (slot.data.csrftoken) {
             cookies.push({
               name: "csrftoken",
-              value: this.settings.threadsCsrftoken,
+              value: slot.data.csrftoken,
               domain,
               path: "/",
               secure: true,
               sameSite: "Lax",
             });
           }
-          if (this.settings.threadsDsUserId) {
+          if (slot.data.ds_user_id) {
             cookies.push({
               name: "ds_user_id",
-              value: this.settings.threadsDsUserId,
+              value: slot.data.ds_user_id,
               domain,
               path: "/",
               secure: true,
@@ -132,15 +238,23 @@ export class ThreadsScraper {
             });
           }
         }
-        await this._context.addCookies(cookies);
-      } else if (this.settings.threadsUsername && this.settings.threadsPassword) {
-        await this._loginWithCredentials(this._context);
+        await context.addCookies(cookies);
+      } else if (slot.data.username && slot.data.password) {
+        await this._loginWithCredentials(context, slot);
       }
     }
-    return this._context;
+    this._slotBrowsers.set(idx, browser);
+    this._slotContexts.set(idx, context);
+    return context;
   }
 
-  async _loginWithCredentials(context) {
+  async _loginWithCredentials(context, slot = null) {
+    const data = slot?.data || {};
+    const username = data.username || this.settings.threadsUsername || "";
+    const password = data.password || this.settings.threadsPassword || "";
+    const storagePath = String(
+      data.storage_state_path || this.settings.threadsStorageStatePath
+    );
     const page = await context.newPage();
     try {
       await page.goto("https://www.threads.com/login", {
@@ -153,13 +267,13 @@ export class ThreadsScraper {
         )
         .first;
       await userInput.waitFor({ timeout: 15000 });
-      await userInput.fill(this.settings.threadsUsername || "");
+      await userInput.fill(username);
 
       const pwdInput = page
         .locator('input[type="password"], input[name="password"]')
         .first;
       await pwdInput.waitFor({ timeout: 10000 });
-      await pwdInput.fill(this.settings.threadsPassword || "");
+      await pwdInput.fill(password);
       await pwdInput.press("Enter");
       await page.waitForTimeout(5000);
 
@@ -177,10 +291,8 @@ export class ThreadsScraper {
         throw new Error("Login Threads gagal (masih di halaman login).");
       }
 
-      fs.mkdirSync(path.dirname(this.settings.threadsStorageStatePath), {
-        recursive: true,
-      });
-      await context.storageState({ path: this.settings.threadsStorageStatePath });
+      fs.mkdirSync(path.dirname(storagePath), { recursive: true });
+      await context.storageState({ path: storagePath });
     } finally {
       await page.close();
     }
@@ -309,93 +421,180 @@ export class ThreadsScraper {
     return cleaned.length > 0 ? cleaned : ["claude.ai/referral"];
   }
 
+  _threadsQueryPool() {
+    const pool = this._buildThreadsQueries();
+    if (pool.join(" ").toLowerCase().includes("claude")) {
+      for (const extra of [
+        "claude referral",
+        "claude guest pass",
+        "claude invite",
+      ]) {
+        if (!pool.includes(extra)) pool.push(extra);
+      }
+    }
+    return pool;
+  }
+
   async _fetchViaPlaywright() {
     const now = Date.now();
-    const context = await this._ensurePlaywrightContext();
     const collected = new Map();
-    const queries = this._buildThreadsQueries();
+    let lastErr = null;
+    let attemptedAny = false;
 
-    if (queries.length > 0) {
-      const fastQueries = queries.filter((q) => q.includes("/") || q.includes(".")).slice(0, 2);
-      const pool = fastQueries.length > 0 ? fastQueries : queries.slice(0, 2);
-      const query = pool[this._queryCursor % pool.length];
-      this._queryCursor = (this._queryCursor + 1) % pool.length;
+    for (let attempt = 0; attempt < Math.max(1, this._sessions.length); attempt += 1) {
+      const slot = this._sessions.acquire();
+      if (!slot) break;
+      attemptedAny = true;
 
-      let page = this._livePages.get(query);
-      const isFirst = !page || page.isClosed();
-      if (isFirst) {
-        page = await context.newPage();
-        this._livePages.set(query, page);
-      }
-
-      const targetUrl = `https://www.threads.com/search?q=${encodeURIComponent(
-        query
-      )}&serp_type=recent`;
+      let context;
       try {
-        const posts = await this._scrapeThreadsPage(
-          page,
-          targetUrl,
-          `fast:${query}`,
-          true,
-          isFirst
-        );
-        const newest = posts
-          .map((p) => p.createdAt)
-          .filter(Boolean)
-          .sort((a, b) => b.getTime() - a.getTime())[0];
-        console.info(
-          `[Threads] FastTab [${query}] -> ${posts.length} post (terbaru=${
-            newest ? newest.toISOString() : "unknown"
-          })`
-        );
-        for (const p of posts) collected.set(p.postId, p);
+        context = await this._ensurePlaywrightContext(slot);
       } catch (err) {
-        if (!page.isClosed()) await page.close().catch(() => {});
-        this._livePages.delete(query);
-        throw err;
+        this._sessions.markFailure(slot, `browser launch: ${err?.message || err}`);
+        lastErr = err;
+        continue;
+      }
+
+      const slotPosts = new Map();
+      let slotErr = null;
+      const queries = this._threadsQueryPool();
+      if (queries.length > 0) {
+        const query = queries[this._queryCursor % queries.length];
+        this._queryCursor = (this._queryCursor + 1) % queries.length;
+        const targetUrl = `https://www.threads.com/search?q=${encodeURIComponent(
+          query
+        )}&serp_type=recent`;
+        try {
+          let posts;
+          if (this.settings.fastMode) {
+            const key = `${slot.index}::${query}`;
+            let page = this._livePages.get(key);
+            const isFirst = !page || page.isClosed();
+            if (isFirst) {
+              page = await context.newPage();
+              this._livePages.set(key, page);
+            }
+            try {
+              posts = await this._scrapeThreadsPage(
+                page,
+                targetUrl,
+                `fast:${query}`,
+                true,
+                isFirst
+              );
+            } catch (err) {
+              if (page && !page.isClosed()) await page.close().catch(() => {});
+              this._livePages.delete(key);
+              throw err;
+            }
+          } else {
+            const page = await context.newPage();
+            try {
+              posts = await this._scrapeThreadsPage(
+                page,
+                targetUrl,
+                `search:${query}`,
+                true,
+                true
+              );
+            } finally {
+              await page.close().catch(() => {});
+            }
+          }
+          for (const p of posts) slotPosts.set(p.postId, p);
+          if (this.settings.fastMode) {
+            const newest = posts
+              .map((p) => p.createdAt)
+              .filter(Boolean)
+              .sort((a, b) => b.getTime() - a.getTime())[0];
+            console.info(
+              `[Threads] FastTab [${query}] -> ${posts.length} post (terbaru=${
+                newest ? newest.toISOString() : "unknown"
+              })`
+            );
+          }
+        } catch (err) {
+          slotErr = err;
+        }
+      }
+
+      if (slotPosts.size > 0) {
+        for (const [id, post] of slotPosts.entries()) collected.set(id, post);
+        this._sessions.markSuccess(slot);
+        const runSecondary =
+          !this.settings.fastMode ||
+          now - this._lastSecondaryMs >=
+            this.settings.secondaryScanIntervalSeconds * 1000;
+        if (runSecondary) {
+          this._lastSecondaryMs = now;
+          if (this.settings.threadsScanHome) {
+            const homePage = await context.newPage();
+            try {
+              for (const p of await this._scrapeThreadsPage(
+                homePage,
+                "https://www.threads.com/",
+                "home",
+                false,
+                true
+              )) {
+                collected.set(p.postId, p);
+              }
+            } catch (err) {
+              console.warn(`[Threads] Home scan skipped: ${err?.message || err}`);
+            } finally {
+              await homePage.close().catch(() => {});
+            }
+          }
+          for (const handle of this.settings.threadsWatchProfiles.slice(0, 3)) {
+            const pPage = await context.newPage();
+            try {
+              for (const p of await this._scrapeThreadsPage(
+                pPage,
+                `https://www.threads.com/@${handle}`,
+                `@${handle}`,
+                false,
+                true
+              )) {
+                collected.set(p.postId, p);
+              }
+            } catch (err) {
+              console.warn(
+                `[Threads] Profile @${handle} scan skipped: ${err?.message || err}`
+              );
+            } finally {
+              await pPage.close().catch(() => {});
+            }
+          }
+        }
+        return [...collected.values()];
+      }
+
+      if (slotErr) {
+        const reason = String(slotErr?.message || slotErr);
+        const lower = reason.toLowerCase();
+        const cooldown = ["429", "rate limit", "rate-limit", "login", "captcha", "blocked"].some(
+          (kw) => lower.includes(kw)
+        )
+          ? 600
+          : null;
+        this._sessions.markFailure(slot, reason, cooldown);
+        lastErr = slotErr;
+      } else {
+        this._sessions.recordEmpty(slot, "0 post", 2);
+        console.warn(`[Threads] Sesi ${slot.label} mengembalikan 0 post.`);
       }
     }
 
-    const runSecondary =
-      !this.settings.fastMode ||
-      now - this._lastSecondaryMs >= this.settings.secondaryScanIntervalSeconds * 1000;
-    if (runSecondary) {
-      this._lastSecondaryMs = now;
-      if (this.settings.threadsScanHome) {
-        const homePage = await context.newPage();
-        try {
-          for (const p of await this._scrapeThreadsPage(
-            homePage,
-            "https://www.threads.com/",
-            "home",
-            false,
-            true
-          )) {
-            collected.set(p.postId, p);
-          }
-        } finally {
-          await homePage.close().catch(() => {});
-        }
+    if (!attemptedAny) {
+      if (this._sessions.allCooling()) {
+        console.info(
+          `[Threads] Semua sesi sedang cooldown (${this._sessions.statusSummary()}); scan dilewati.`
+        );
       }
-      for (const handle of this.settings.threadsWatchProfiles.slice(0, 3)) {
-        const pPage = await context.newPage();
-        try {
-          for (const p of await this._scrapeThreadsPage(
-            pPage,
-            `https://www.threads.com/@${handle}`,
-            `@${handle}`,
-            false,
-            true
-          )) {
-            collected.set(p.postId, p);
-          }
-        } finally {
-          await pPage.close().catch(() => {});
-        }
-      }
+      return [];
     }
-
-    return [...collected.values()];
+    if (lastErr) throw lastErr;
+    return [];
   }
 
   async fetchRecentPosts() {
@@ -403,10 +602,7 @@ export class ThreadsScraper {
     if (!ready) return [];
 
     let posts = [];
-    const hasPwCreds =
-      fs.existsSync(this.settings.threadsStorageStatePath) ||
-      this.settings.threadsSessionid ||
-      (this.settings.threadsUsername && this.settings.threadsPassword);
+    const hasPwCreds = this._poolReady();
 
     if (this.settings.threadsAccessToken) {
       posts = await this._fetchViaApi();
@@ -450,17 +646,6 @@ export class ThreadsScraper {
   }
 
   async close() {
-    for (const p of this._livePages.values()) {
-      if (!p.isClosed()) await p.close().catch(() => {});
-    }
-    this._livePages.clear();
-    if (this._context) {
-      await this._context.close().catch(() => {});
-      this._context = null;
-    }
-    if (this._browser) {
-      await this._browser.close().catch(() => {});
-      this._browser = null;
-    }
+    await this._resetPlaywrightBrowser();
   }
 }

@@ -45,6 +45,42 @@ function getCsv(name, defaultList) {
     .filter(Boolean);
 }
 
+function getJsonSessions(name) {
+  const raw = (process.env[name] || "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    const list =
+      parsed && !Array.isArray(parsed) && Array.isArray(parsed.sessions)
+        ? parsed.sessions
+        : parsed;
+    return Array.isArray(list)
+      ? list.filter((item) => item && typeof item === "object")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function getProxyPool(name) {
+  const raw = (process.env[name] || "").trim();
+  if (!raw) return [];
+  if (raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.map((item) => String(item || "").trim()).filter(Boolean)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  return raw
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 export function loadSettings(envFile = ".env") {
   const resolved = path.resolve(envFile);
   loadDotenvFallback(resolved);
@@ -133,6 +169,8 @@ export function loadSettings(envFile = ".env") {
     xNitterBaseUrl: (process.env.X_NITTER_BASE_URL || "").trim().replace(/\/+$/, "") || null,
     xScanHome: getBool("X_SCAN_HOME", true),
     xWatchProfiles: getCsv("X_WATCH_PROFILES", []).map((p) => p.replace(/^@/, "")),
+    xSessions: getJsonSessions("X_SESSION_POOL"),
+    xProxies: getProxyPool("X_PROXY_POOL"),
 
     threadsEnabled: getBool("THREADS_ENABLED", true),
     threadsAccessToken: (process.env.THREADS_ACCESS_TOKEN || "").trim() || null,
@@ -148,6 +186,9 @@ export function loadSettings(envFile = ".env") {
     threadsWatchProfiles: getCsv("THREADS_WATCH_PROFILES", []).map((p) =>
       p.replace(/^@/, "")
     ),
+    threadsSessions: getJsonSessions("THREADS_SESSION_POOL"),
+    threadsProxies: getProxyPool("THREADS_PROXY_POOL"),
+    sessionCooldownSeconds: getInt("SESSION_COOLDOWN_SECONDS", 300, 30),
 
     webSearchFallback: getBool("WEB_SEARCH_FALLBACK", true),
     playwrightHeadless: getBool("PLAYWRIGHT_HEADLESS", true),
@@ -178,6 +219,18 @@ export function loadSettings(envFile = ".env") {
     ]),
     githubEnabled: getBool("GITHUB_ENABLED", true),
     githubToken: (process.env.GITHUB_TOKEN || "").trim() || null,
+
+    // BozRouter / OpenAI-compatible gateway (optional, preferred over Gemini when set)
+    bozrouterApiKey: (process.env.BOZROUTER_API_KEY || "").trim() || null,
+    bozrouterBaseUrl: (
+      process.env.BOZROUTER_BASE_URL || "https://api.bozrouter.com/v1"
+    )
+      .trim()
+      .replace(/\/+$/, ""),
+    bozrouterModel: (
+      process.env.BOZROUTER_MODEL || "deepseek-v4.1-flash-1214"
+    ).trim(),
+    bozrouterWebDiscovery: getBool("BOZROUTER_WEB_DISCOVERY", false),
 
     geminiApiKey: (process.env.GEMINI_API_KEY || "").trim() || null,
     geminiModel: (process.env.GEMINI_MODEL || "gemini-2.5-flash-lite").trim(),

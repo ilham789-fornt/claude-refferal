@@ -412,7 +412,7 @@ class MonitorAndFormatterTests(unittest.IsolatedAsyncioTestCase):
 
             await app._send_status(_DummyMsg())  # type: ignore[arg-type]
             self.assertEqual(len(sent_texts), 1)
-            self.assertIn("Gemini AI Extractor", sent_texts[0])
+            self.assertIn("AI Extractor:", sent_texts[0])
             self.assertIn("Bluesky:", sent_texts[0])
 
 

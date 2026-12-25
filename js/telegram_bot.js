@@ -116,7 +116,7 @@ export class TelegramApp {
     if (this.monitor?.geminiAgent) {
       const [aiReady, aiDesc] = this.monitor.geminiAgent.extractorStatusSummary();
       lines.push(
-        `${aiReady ? "🤖" : "⚪"} <b>Gemini AI Extractor:</b> ${escapeHtml(aiDesc)}`
+        `${aiReady ? "🤖" : "⚪"} <b>AI Extractor:</b> ${escapeHtml(aiDesc)}`
       );
     }
 

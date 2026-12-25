@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus
@@ -11,6 +12,7 @@ from ..config import Settings
 from ..extractor import parse_social_timestamp
 from ..models import Platform, SocialPost
 from .base import BaseScraper, resolve_post_short_urls
+from .session_pool import SessionPool
 from .web_fallback import WebIndexFallback
 
 if TYPE_CHECKING:
@@ -26,9 +28,14 @@ class ThreadsScraper(BaseScraper):
         self.settings = settings
         self._client: httpx.AsyncClient | None = None
         self._pw = None
-        self._browser = None
-        self._context = None
-        self._live_pages: dict[str, Any] = {}
+        self._slot_browsers: dict[int, Any] = {}
+        self._slot_contexts: dict[int, Any] = {}
+        self._live_pages: dict[tuple[int, str], Any] = {}
+        self._sessions = SessionPool(
+            self._build_session_entries(),
+            self.settings.threads_proxies,
+            cooldown_seconds=self.settings.session_cooldown_seconds,
+        )
         self._last_secondary_mono: float = 0.0
         self._query_cursor: int = 0
         self._playwright_unavailable: bool = False
@@ -39,6 +46,8 @@ class ThreadsScraper(BaseScraper):
             return False, "Dinonaktifkan di .env"
         if self.settings.threads_access_token:
             return True, "Aktif (Threads Graph API)"
+        if self.settings.threads_sessions and len(self._sessions) > 0:
+            return True, f"Aktif (Playwright pool: {len(self._sessions)} sesi)"
         if self.settings.threads_storage_state_path.exists():
             return True, f"Aktif (Playwright session: {self.settings.threads_storage_state_path})"
         if self.settings.threads_sessionid:
@@ -116,51 +125,146 @@ class ThreadsScraper(BaseScraper):
         "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
     )
 
-    async def _launch_browser(self, pw: Any) -> Any:
+    def _build_session_entries(self) -> list[dict[str, Any]]:
+        configured = list(self.settings.threads_sessions or [])
+        legacy = not configured
+        raw_list = configured if configured else [{}]
+        entries: list[dict[str, Any]] = []
+        for idx, raw in enumerate(raw_list):
+            if not isinstance(raw, dict):
+                continue
+            if legacy:
+                sessionid = self.settings.threads_sessionid
+                csrftoken = self.settings.threads_csrftoken
+                ds_user_id = self.settings.threads_ds_user_id
+                username = self.settings.threads_username
+                password = self.settings.threads_password
+                storage_path = self.settings.threads_storage_state_path
+            else:
+                sessionid = raw.get("sessionid") or raw.get("threads_sessionid")
+                csrftoken = raw.get("csrftoken") or raw.get("threads_csrftoken")
+                ds_user_id = raw.get("ds_user_id") or raw.get("threads_ds_user_id")
+                username = raw.get("username") or raw.get("threads_username")
+                password = raw.get("password") or raw.get("threads_password")
+                path_raw = raw.get("storage_state_path") or raw.get("path")
+                storage_path = (
+                    Path(str(path_raw))
+                    if path_raw
+                    else Path(f"auth_states/threads_session_{idx + 1}.json")
+                )
+            entries.append(
+                {
+                    "label": str(raw.get("label") or f"threads-{idx + 1}"),
+                    "sessionid": str(sessionid or "").strip() or None,
+                    "csrftoken": str(csrftoken or "").strip() or None,
+                    "ds_user_id": str(ds_user_id or "").strip() or None,
+                    "username": str(username or "").strip() or None,
+                    "password": str(password or "").strip() or None,
+                    "storage_state_path": Path(storage_path),
+                }
+            )
+        return entries
+
+    def _pool_ready(self) -> bool:
+        if not self.settings.threads_sessions:
+            return bool(
+                self.settings.threads_storage_state_path.exists()
+                or self.settings.threads_sessionid
+                or (self.settings.threads_username and self.settings.threads_password)
+            )
+        return any(
+            slot.data.get("sessionid")
+            or (slot.data.get("username") and slot.data.get("password"))
+            or Path(slot.data.get("storage_state_path")).exists()
+            for slot in self._sessions.slots
+        )
+
+    async def _launch_browser(self, pw: Any, slot: Any) -> Any:
         args = ["--disable-blink-features=AutomationControlled"]
         if self.settings.playwright_headless:
             args.append("--headless=new")
+        proxy_opt: dict[str, Any] = {}
+        if slot is not None and slot.proxy_config:
+            proxy_opt["proxy"] = slot.proxy_config
         for channel in ("chrome", "chromium", None):
             try:
                 kwargs: dict[str, Any] = {
                     "headless": self.settings.playwright_headless,
                     "args": args,
+                    **proxy_opt,
                 }
                 if channel is not None:
                     kwargs["channel"] = channel
                 return await pw.chromium.launch(**kwargs)
             except Exception:
                 continue
-        return await pw.chromium.launch(headless=self.settings.playwright_headless, args=args)
+        return await pw.chromium.launch(
+            headless=self.settings.playwright_headless, args=args, **proxy_opt
+        )
 
-    async def _ensure_playwright_context(self) -> Any:
-        if self._context is not None:
-            return self._context
+    async def _reset_playwright_browser(self, slot: Any = None) -> None:
+        slots = [slot] if slot is not None else list(self._sessions.slots)
+        for item in slots:
+            idx = item.index
+            for key in [k for k in list(self._live_pages) if k[0] == idx]:
+                page = self._live_pages.pop(key, None)
+                if page is not None:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+            ctx = self._slot_contexts.pop(idx, None)
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            browser = self._slot_browsers.pop(idx, None)
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+        if slot is None and self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+
+    async def _ensure_playwright_context(self, slot: Any) -> Any:
+        idx = slot.index
+        if self._slot_contexts.get(idx) is not None:
+            return self._slot_contexts[idx]
         from playwright.async_api import async_playwright
 
-        self._pw = await async_playwright().start()
-        self._browser = await self._launch_browser(self._pw)
-        if self.settings.threads_storage_state_path.exists():
-            self._context = await self._browser.new_context(
-                storage_state=str(self.settings.threads_storage_state_path),
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+        browser = await self._launch_browser(self._pw, slot)
+        storage_path = Path(slot.data.get("storage_state_path"))
+        has_state = storage_path.exists()
+        if has_state:
+            context = await browser.new_context(
+                storage_state=str(storage_path),
                 viewport={"width": 1280, "height": 900},
                 user_agent=self.DESKTOP_CHROME_UA,
             )
         else:
-            self._context = await self._browser.new_context(
+            context = await browser.new_context(
                 viewport={"width": 1280, "height": 900},
                 user_agent=self.DESKTOP_CHROME_UA,
             )
-            await self._context.add_init_script(
+            await context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
-            if self.settings.threads_sessionid:
+            sessionid = slot.data.get("sessionid")
+            if sessionid:
                 cookies: list[dict[str, Any]] = []
                 for domain in (".threads.com", ".threads.net"):
                     cookies.append(
                         {
                             "name": "sessionid",
-                            "value": self.settings.threads_sessionid,
+                            "value": sessionid,
                             "domain": domain,
                             "path": "/",
                             "httpOnly": True,
@@ -168,35 +272,43 @@ class ThreadsScraper(BaseScraper):
                             "sameSite": "None",
                         }
                     )
-                    if self.settings.threads_csrftoken:
+                    if slot.data.get("csrftoken"):
                         cookies.append(
                             {
                                 "name": "csrftoken",
-                                "value": self.settings.threads_csrftoken,
+                                "value": slot.data["csrftoken"],
                                 "domain": domain,
                                 "path": "/",
                                 "secure": True,
                                 "sameSite": "Lax",
                             }
                         )
-                    if self.settings.threads_ds_user_id:
+                    if slot.data.get("ds_user_id"):
                         cookies.append(
                             {
                                 "name": "ds_user_id",
-                                "value": self.settings.threads_ds_user_id,
+                                "value": slot.data["ds_user_id"],
                                 "domain": domain,
                                 "path": "/",
                                 "secure": True,
                                 "sameSite": "Lax",
                             }
                         )
-                await self._context.add_cookies(cookies)
-            elif self.settings.threads_username and self.settings.threads_password:
-                await self._login_with_credentials(self._context)
-        return self._context
+                await context.add_cookies(cookies)
+            elif slot.data.get("username") and slot.data.get("password"):
+                await self._login_with_credentials(context, slot)
+        self._slot_browsers[idx] = browser
+        self._slot_contexts[idx] = context
+        return context
 
-    async def _login_with_credentials(self, context: Any) -> None:
+    async def _login_with_credentials(self, context: Any, slot: Any = None) -> None:
         """Attempt standard Threads/Instagram form login; stop if 2FA/CAPTCHA appears."""
+        data = slot.data if slot is not None else {}
+        username = data.get("username") or self.settings.threads_username or ""
+        password = data.get("password") or self.settings.threads_password or ""
+        storage_path = Path(
+            data.get("storage_state_path") or self.settings.threads_storage_state_path
+        )
         page = await context.new_page()
         try:
             await page.goto(
@@ -208,11 +320,11 @@ class ThreadsScraper(BaseScraper):
                 'input[placeholder*="Username"], input[placeholder*="phone"], input[name="username"]'
             ).first
             await user_input.wait_for(timeout=15000)
-            await user_input.fill(self.settings.threads_username or "")
+            await user_input.fill(username)
 
             pwd_input = page.locator('input[type="password"], input[name="password"]').first
             await pwd_input.wait_for(timeout=10000)
-            await pwd_input.fill(self.settings.threads_password or "")
+            await pwd_input.fill(password)
             await pwd_input.press("Enter")
             await page.wait_for_timeout(5000)
 
@@ -231,12 +343,9 @@ class ThreadsScraper(BaseScraper):
                     "Login Threads gagal (masih di halaman login). Periksa THREADS_USERNAME/THREADS_PASSWORD atau gunakan cookie THREADS_SESSIONID."
                 )
 
-            self.settings.threads_storage_state_path.parent.mkdir(parents=True, exist_ok=True)
-            await context.storage_state(path=str(self.settings.threads_storage_state_path))
-            logger.info(
-                "Login Threads berhasil dan session disimpan ke %s",
-                self.settings.threads_storage_state_path,
-            )
+            storage_path.parent.mkdir(parents=True, exist_ok=True)
+            await context.storage_state(path=str(storage_path))
+            logger.info("Login Threads berhasil dan session disimpan ke %s", storage_path)
         finally:
             await page.close()
 
@@ -356,16 +465,27 @@ class ThreadsScraper(BaseScraper):
                 cleaned.append(norm)
         return cleaned or ["claude.ai/referral"]
 
+    def _threads_query_pool(self) -> list[str]:
+        """Exact URL query plus broader Claude keywords for fresher Threads recall."""
+        pool = list(self._build_threads_queries())
+        joined = " ".join(pool).lower()
+        if "claude" in joined:
+            for extra in ("claude referral", "claude guest pass", "claude invite"):
+                if extra not in pool:
+                    pool.append(extra)
+        return pool
+
     async def _scrape_threads_live_tab(
-        self, context: Any, query: str
+        self, context: Any, query: str, slot: Any
     ) -> list[SocialPost]:
-        """Keep persistent Threads Search tab open (on Recent) and reload fast."""
+        """Keep persistent Threads Search tab open per session and reload fast."""
         target_url = f"https://www.threads.com/search?q={quote_plus(query)}&serp_type=recent"
-        page = self._live_pages.get(query)
+        slot_key = (slot.index, query)
+        page = self._live_pages.get(slot_key)
         is_first_load = page is None or page.is_closed()
         if is_first_load:
             page = await context.new_page()
-            self._live_pages[query] = page
+            self._live_pages[slot_key] = page
 
         try:
             if is_first_load:
@@ -489,53 +609,115 @@ class ThreadsScraper(BaseScraper):
                     await page.close()
             except Exception:
                 pass
-            self._live_pages.pop(query, None)
+            self._live_pages.pop(slot_key, None)
             raise
 
     async def _fetch_via_playwright(self) -> list[SocialPost]:
         now = time.monotonic()
-        context = await self._ensure_playwright_context()
         collected: dict[str, SocialPost] = {}
+        active_slot = None
+        active_context = None
+        last_err: Exception | None = None
+        attempted_any = False
 
-        queries = self._build_threads_queries()
-        if self.settings.fast_mode and queries:
-            fast_queries = [q for q in queries if "/" in q or "." in q][:2] or queries[:2]
-            query = fast_queries[self._query_cursor % len(fast_queries)]
-            self._query_cursor = (self._query_cursor + 1) % len(fast_queries)
-            for p in await self._scrape_threads_live_tab(context, query):
-                collected[p.post_id] = p
-        elif queries:
-            query = queries[self._query_cursor % len(queries)]
-            self._query_cursor = (self._query_cursor + 1) % len(queries)
-            search_url = (
-                f"https://www.threads.com/search?q={quote_plus(query)}&serp_type=recent"
+        for _ in range(max(1, len(self._sessions))):
+            slot = self._sessions.acquire()
+            if slot is None:
+                break
+            attempted_any = True
+            try:
+                context = await self._ensure_playwright_context(slot)
+            except Exception as exc:
+                self._sessions.mark_failure(slot, f"browser launch: {exc}")
+                last_err = exc
+                continue
+
+            slot_posts: dict[str, SocialPost] = {}
+            slot_err: Exception | None = None
+            queries = self._threads_query_pool()
+            if queries:
+                query = queries[self._query_cursor % len(queries)]
+                self._query_cursor = (self._query_cursor + 1) % len(queries)
+                try:
+                    if self.settings.fast_mode:
+                        for p in await self._scrape_threads_live_tab(
+                            context, query, slot
+                        ):
+                            slot_posts[p.post_id] = p
+                    else:
+                        search_url = (
+                            f"https://www.threads.com/search?q={quote_plus(query)}&serp_type=recent"
+                        )
+                        for p in await self._scrape_threads_url(
+                            context, search_url, f"search:{query}", click_recent=True
+                        ):
+                            slot_posts[p.post_id] = p
+                except Exception as exc:
+                    slot_err = exc
+
+            if slot_posts:
+                collected.update(slot_posts)
+                self._sessions.mark_success(slot)
+                active_slot = slot
+                active_context = context
+                break
+
+            if slot_err is not None:
+                reason = str(slot_err)
+                lower = reason.lower()
+                cooldown = (
+                    600
+                    if any(
+                        kw in lower
+                        for kw in ("429", "rate limit", "rate-limit", "login", "captcha", "blocked")
+                    )
+                    else None
+                )
+                self._sessions.mark_failure(slot, reason, cooldown)
+                last_err = slot_err
+            else:
+                self._sessions.record_empty(slot, "0 post", threshold=2)
+                logger.warning("Threads sesi %s mengembalikan 0 post.", slot.label)
+
+        if active_context is not None:
+            run_secondary = (not self.settings.fast_mode) or (
+                (now - self._last_secondary_mono)
+                >= self.settings.secondary_scan_interval_seconds
             )
-            for p in await self._scrape_threads_url(
-                context, search_url, f"search:{query}", click_recent=True
-            ):
-                collected[p.post_id] = p
+            if run_secondary:
+                self._last_secondary_mono = now
+                if self.settings.threads_scan_home:
+                    try:
+                        for p in await self._scrape_threads_url(
+                            active_context, "https://www.threads.com/", "home", click_recent=False
+                        ):
+                            collected[p.post_id] = p
+                    except Exception as exc:
+                        logger.warning("Threads Home scan skipped: %s", exc)
 
-        run_secondary = (not self.settings.fast_mode) or (
-            (now - self._last_secondary_mono) >= self.settings.secondary_scan_interval_seconds
-        )
-        if run_secondary:
-            self._last_secondary_mono = now
-            if self.settings.threads_scan_home:
-                for p in await self._scrape_threads_url(
-                    context, "https://www.threads.com/", "home", click_recent=False
-                ):
-                    collected[p.post_id] = p
+                for handle in self.settings.threads_watch_profiles[:3]:
+                    try:
+                        for p in await self._scrape_threads_url(
+                            active_context,
+                            f"https://www.threads.com/@{handle}",
+                            f"@{handle}",
+                            click_recent=False,
+                        ):
+                            collected[p.post_id] = p
+                    except Exception as exc:
+                        logger.warning("Threads profil @%s scan skipped: %s", handle, exc)
+            return list(collected.values())
 
-            for handle in self.settings.threads_watch_profiles[:3]:
-                for p in await self._scrape_threads_url(
-                    context,
-                    f"https://www.threads.com/@{handle}",
-                    f"@{handle}",
-                    click_recent=False,
-                ):
-                    collected[p.post_id] = p
-
-        return list(collected.values())
+        if not attempted_any:
+            if self._sessions.all_cooling():
+                logger.info(
+                    "Threads: semua sesi sedang cooldown (%s); scan dilewati.",
+                    self._sessions.status_summary(),
+                )
+            return []
+        if last_err is not None:
+            raise last_err
+        return []
 
     async def fetch_recent_posts(self) -> list[SocialPost]:
         ready, _ = self.status_summary()
@@ -544,11 +726,7 @@ class ThreadsScraper(BaseScraper):
 
         if self.settings.threads_access_token:
             posts = await self._fetch_via_api()
-        elif (
-            self.settings.threads_storage_state_path.exists()
-            or self.settings.threads_sessionid
-            or (self.settings.threads_username and self.settings.threads_password)
-        ) and not self._playwright_unavailable:
+        elif self._pool_ready() and not self._playwright_unavailable:
             try:
                 posts = await self._fetch_via_playwright()
             except Exception as exc:
@@ -581,22 +759,7 @@ class ThreadsScraper(BaseScraper):
         return posts
 
     async def close(self) -> None:
-        for page in self._live_pages.values():
-            try:
-                if not page.is_closed():
-                    await page.close()
-            except Exception:
-                pass
-        self._live_pages.clear()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        await self._reset_playwright_browser()
